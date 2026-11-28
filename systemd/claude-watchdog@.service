@@ -1,0 +1,25 @@
+# claude-watchdog, one instance per Claude Code session, as a systemd user unit.
+#
+#   cp systemd/claude-watchdog@.service ~/.config/systemd/user/
+#   $EDITOR ~/.config/claude-watchdog/<name>.env       # see README "Configuration"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now claude-watchdog@<name>
+#
+# Logs: journalctl --user -u claude-watchdog@<name> -f
+# Force a clear: systemctl --user kill -s SIGUSR1 claude-watchdog@<name>
+
+[Unit]
+Description=Claude Code session watchdog (%i)
+After=default.target
+
+[Service]
+Type=simple
+# tmux lives in /usr/local/bin on some systems; the env file may override this.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=%h/.config/claude-watchdog/%i.env
+ExecStart=/usr/bin/python3 -u %h/.local/bin/claude-watchdog
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

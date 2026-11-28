@@ -1,0 +1,51 @@
+#!/bin/sh
+# PROVIDE: claude_watchdog_@NAME@
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+#
+# claude-watchdog instance @NAME@ for FreeBSD rc(8). Render and install as root:
+#
+#   sed -e 's|@NAME@|<name>|g' -e 's|@USER@|<user>|g' -e 's|@HOME@|<home>|g' \
+#       -e 's|@SCRIPT@|<checkout>/claude_watchdog.py|g' \
+#       rc.d/claude_watchdog.in > /usr/local/etc/rc.d/claude_watchdog_<name>
+#   chmod 755 /usr/local/etc/rc.d/claude_watchdog_<name>
+#   sysrc claude_watchdog_<name>_enable=YES
+#   service claude_watchdog_<name> start
+#
+# Configuration: @HOME@/.config/claude-watchdog/@NAME@.env, the same file as
+# for systemd. rc.subr sources it with sh, so double-quote values with spaces.
+# Log: <home>/.local/state/claude-watchdog/<name>.log
+# Force a clear: kill -USR1 "$(cat <home>/.local/state/claude-watchdog/<name>.child.pid)"
+
+. /etc/rc.subr
+
+name="claude_watchdog_@NAME@"
+rcvar="claude_watchdog_@NAME@_enable"
+
+load_rc_config "$name"
+
+: ${claude_watchdog_@NAME@_enable:=NO}
+: ${claude_watchdog_@NAME@_user:=@USER@}
+: ${claude_watchdog_@NAME@_home:=@HOME@}
+: ${claude_watchdog_@NAME@_env_file:=@HOME@/.config/claude-watchdog/@NAME@.env}
+: ${claude_watchdog_@NAME@_script:=@SCRIPT@}
+
+statedir="${claude_watchdog_@NAME@_home}/.local/state/claude-watchdog"
+pidfile="${statedir}/@NAME@.pid"
+logfile="${statedir}/@NAME@.log"
+
+# rc.subr already runs the command as ${name}_user through `su -m`: passing -u
+# to daemon(8) as well makes it fail to set the user context and respawn in a
+# tight loop. `su -m` keeps root's HOME, and the transcripts live under the
+# user's ~/.claude: set HOME. rc-started services get no login PATH, and tmux,
+# ps and python3 live in /usr/local/bin.
+command="/usr/sbin/daemon"
+command_args="-f -r -R 5 -P ${pidfile} -p ${statedir}/@NAME@.child.pid -o ${logfile} -- env HOME=${claude_watchdog_@NAME@_home} PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/python3 -u ${claude_watchdog_@NAME@_script}"
+
+start_precmd="claude_watchdog_@NAME@_prestart"
+claude_watchdog_@NAME@_prestart()
+{
+	install -d -o "${claude_watchdog_@NAME@_user}" -m 700 "${statedir}"
+}
+
+run_rc_command "$1"
