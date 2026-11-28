@@ -229,8 +229,8 @@ def test_pane_view(text, box, busy, dialog, typed):
 
 
 class FakePane:
-    def __init__(self, id="%1", window="main", cmd="claude", path="/work/session", index="0", pid="100"):
-        self.row = dict(id=id, window=window, index=index, cmd=cmd, path=path, pid=pid)
+    def __init__(self, id="%1", window="main", cmd="claude", path="/work/session", index="0", pid="100", role=""):
+        self.row = dict(id=id, window=window, index=index, cmd=cmd, path=path, pid=pid, role=role)
         self.typed = ""
         self.busy = False
         self.screen = None      # a fixed screen instead of the rendered one
@@ -582,6 +582,18 @@ def test_pane_binding():
     pane, why = wd.find_pane(binding(), t)
     assert pane is None and "refusing to guess" in why
     assert wd.find_pane(binding(pane="%9"), t)[0] is None
+
+
+def test_pane_binding_by_role_option():
+    # A pane user option (tmux set -p @role NAME) survives title changes and
+    # break-pane/join-pane, and names the pane whatever its cwd or window.
+    t = FakeTmux(FakePane("%1", window="w", role="orch"), FakePane("%2", window="w"),
+                 FakePane("%3", window="x", role="other"))
+    assert wd.find_pane(binding(role="orch"), t) == ("%1", "")
+    assert wd.find_pane(binding(role="nobody"), t)[0] is None
+    t.list.append(FakePane("%4", role="orch"))
+    pane, why = wd.find_pane(binding(role="orch"), t)
+    assert pane is None and "refusing to guess" in why
 
 
 def test_pane_binding_by_process_tree_where_tmux_shows_node():

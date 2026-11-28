@@ -93,7 +93,8 @@ separately; it checks that the text reached the box before Enter and that the bo
 after. Newlines in a prompt are typed as spaces.
 
 **The pane**, in this order of configuration: `WATCHDOG_PANE` (a pane id like `%3`), or
-`WATCHDOG_WINDOW` (a window name in any tmux session) whose pane runs `WATCHDOG_PANE_CMD`
+`WATCHDOG_PANE_ROLE` (the pane whose tmux user option `@role` has that value: `tmux set -p -t %3
+@role orch`; it follows the pane through `break-pane` and `join-pane`), or `WATCHDOG_WINDOW` (a window name in any tmux session) whose pane runs `WATCHDOG_PANE_CMD`
 (optionally `WATCHDOG_PANE_INDEX`), or the pane running `WATCHDOG_PANE_CMD` in
 `WATCHDOG_SESSION_DIR`. Where tmux shows `node` and no path (FreeBSD), the last falls back to the
 pane whose process tree runs `claude`. Never by pane title: Claude Code renames its pane. More than
@@ -121,6 +122,7 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 | `WATCHDOG_SESSION_DIR` | | directory the session runs in; gives the transcript directory and the pane by cwd |
 | `WATCHDOG_PROJECT_DIR` | from `WATCHDOG_SESSION_DIR` | the transcript directory, when it is elsewhere |
 | `WATCHDOG_PANE` | | tmux pane id (`%3`) |
+| `WATCHDOG_PANE_ROLE` | | value of the pane's `@role` user option |
 | `WATCHDOG_WINDOW` | | tmux window name, any session |
 | `WATCHDOG_PANE_CMD` | `claude` | the pane's foreground command, as tmux reports it |
 | `WATCHDOG_PANE_INDEX` | any | pane index within `WATCHDOG_WINDOW` |

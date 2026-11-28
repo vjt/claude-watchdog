@@ -250,9 +250,10 @@ class PaneView:
         return None
 
 
-PANE_FIELDS = ("id", "window", "index", "cmd", "path", "pid")
+PANE_FIELDS = ("id", "window", "index", "cmd", "path", "pid", "role")
 PANE_FORMAT = "\t".join("#{%s}" % f for f in (
-    "pane_id", "window_name", "pane_index", "pane_current_command", "pane_current_path", "pane_pid"))
+    "pane_id", "window_name", "pane_index", "pane_current_command", "pane_current_path", "pane_pid",
+    "@role"))
 
 
 class Tmux:
@@ -332,6 +333,8 @@ def find_pane(cfg: Config, tmux) -> tuple[str | None, str]:
     want = cfg.binding()
     if cfg.pane:
         hits = [r for r in rows if r["id"] == cfg.pane]
+    elif cfg.role:
+        hits = [r for r in rows if r["role"] == cfg.role]
     elif cfg.window:
         hits = [r for r in rows if r["window"] == cfg.window and r["cmd"] == cfg.pane_cmd
                 and cfg.pane_index in (None, r["index"])]
@@ -390,6 +393,7 @@ class Config:
     session_dir: Path | None
     project_dir: Path
     pane: str | None = None
+    role: str | None = None
     window: str | None = None
     pane_cmd: str = "claude"
     pane_index: str | None = None
@@ -439,9 +443,9 @@ class Config:
         else:
             raise ConfigError("set WATCHDOG_SESSION_DIR (the directory the session runs in) "
                               "or WATCHDOG_PROJECT_DIR (its transcript directory)")
-        pane, window = get("WATCHDOG_PANE"), get("WATCHDOG_WINDOW")
-        if not (pane or window or session_dir):
-            raise ConfigError("set WATCHDOG_PANE, WATCHDOG_WINDOW or WATCHDOG_SESSION_DIR, "
+        pane, role, window = get("WATCHDOG_PANE"), get("WATCHDOG_PANE_ROLE"), get("WATCHDOG_WINDOW")
+        if not (pane or role or window or session_dir):
+            raise ConfigError("set WATCHDOG_PANE, WATCHDOG_PANE_ROLE, WATCHDOG_WINDOW or WATCHDOG_SESSION_DIR, "
                               "or the pane cannot be found")
         max_ctx = get("WATCHDOG_MAX_CTX") or "300000"
         pct = None
@@ -463,6 +467,7 @@ class Config:
             session_dir=session_dir,
             project_dir=project_dir,
             pane=pane,
+            role=role,
             window=window,
             pane_cmd=get("WATCHDOG_PANE_CMD") or "claude",
             pane_index=get("WATCHDOG_PANE_INDEX"),
@@ -498,6 +503,8 @@ class Config:
     def binding(self) -> str:
         if self.pane:
             return f"pane {self.pane}"
+        if self.role:
+            return f"pane with @role {self.role!r}"
         if self.window:
             index = f", index {self.pane_index}" if self.pane_index is not None else ""
             return f"window {self.window!r}, command {self.pane_cmd!r}{index}"
