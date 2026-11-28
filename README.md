@@ -1,5 +1,7 @@
 # claude-watchdog
 
+![A copper robot asleep over a long scroll of notes while a brass night-watchman robot, pocket watch in hand, lays a fresh notebook on the desk](assets/cover.jpg)
+
 Keeps one long-lived [Claude Code](https://docs.claude.com/en/docs/claude-code) session usable from
 outside. It reads the session's transcript and its tmux pane, and types `/clear` and then a resume
 prompt into the pane when the session is stuck on a refusal, has read too much context, or has been
