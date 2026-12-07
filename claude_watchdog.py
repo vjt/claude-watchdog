@@ -13,8 +13,10 @@ tmux pane, and types `/clear` and then a resume prompt into the pane when
 Before any clear but a structural refusal it types a warning and waits for
 that turn to end. Once it has typed /clear it fires nothing until a new
 transcript appears, or WATCHDOG_CLEAR_LOST_SEC passes. Optionally it nudges a
-session idle for WATCHDOG_NUDGE_SEC. Configuration is environment only: see
-README.md.
+session idle for WATCHDOG_NUDGE_SEC. With WATCHDOG_WATCHD_CHECK it also asks
+watchd's scripts/watchd-check whether the session's watchd plugin is alive, and
+when it is DEAD keeps the evidence and types /reload-plugins. Configuration is
+environment only: see README.md.
 
     claude_watchdog.py           run
     claude_watchdog.py status    look at the transcript and the pane once, exit
@@ -25,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -251,6 +254,7 @@ class PaneView:
 
 
 PANE_FIELDS = ("id", "window", "index", "cmd", "path", "pid", "role")
+CMD_TIMEOUT = 10  # seconds for a tmux, ps or watchd-check run
 PANE_FORMAT = "\t".join("#{%s}" % f for f in (
     "pane_id", "window_name", "pane_index", "pane_current_command", "pane_current_path", "pane_pid",
     "@role"))
@@ -263,7 +267,7 @@ class Tmux:
     def _out(self, *args: str) -> str | None:
         try:
             r = self._run(["tmux", *args], capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=10)
+                          encoding="utf-8", errors="replace", timeout=CMD_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired):
             return None
         return r.stdout if r.returncode == 0 else None
@@ -287,7 +291,7 @@ class Tmux:
     def processes(self) -> list[tuple[str, str, str]]:
         try:
             out = self._run(["ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True,
-                            text=True, encoding="utf-8", errors="replace", timeout=10).stdout
+                            text=True, encoding="utf-8", errors="replace", timeout=CMD_TIMEOUT).stdout
         except (OSError, subprocess.TimeoutExpired):
             return []
         procs = []
@@ -379,6 +383,11 @@ def project_dir_for(session_dir: Path) -> Path:
     return Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(session_dir))
 
 
+def default_state_dir(env, label: str) -> Path:
+    base = (env.get("XDG_STATE_HOME") or "").strip()
+    return (Path(base) if base else Path.home() / ".local" / "state") / "claude-watchdog" / label
+
+
 def fmt(template: str, **values) -> str:
     """The template with {label}, {reason}, {idle} filled in. A template with
     any other brace is used as written rather than not at all."""
@@ -417,6 +426,9 @@ class Config:
     forced_clear_msg: str = DEFAULT_FORCED
     refusal_re: re.Pattern | None = re.compile(REFUSAL_TEXT, re.IGNORECASE)
     grant_as: str | None = None
+    watchd_check: Path | None = None
+    watchd_data: Path | None = None
+    state_dir: Path | None = None
 
     @classmethod
     def from_env(cls, env) -> Config:
@@ -463,6 +475,12 @@ class Config:
         except re.error as e:
             raise ConfigError(f"WATCHDOG_REFUSAL_PATTERN: {e}") from None
         resume_file = get("WATCHDOG_RESUME_PROMPT_FILE")
+        label = get("WATCHDOG_LABEL") or "claude-watchdog"
+        watchd_check, watchd_data = get("WATCHDOG_WATCHD_CHECK"), get("WATCHDOG_WATCHD_DATA")
+        if watchd_check and not session_dir:
+            raise ConfigError("WATCHDOG_WATCHD_CHECK needs WATCHDOG_SESSION_DIR: "
+                              "watchd names the session's board after it")
+        state_dir = get("WATCHDOG_STATE_DIR")
         return cls(
             session_dir=session_dir,
             project_dir=project_dir,
@@ -471,7 +489,7 @@ class Config:
             window=window,
             pane_cmd=get("WATCHDOG_PANE_CMD") or "claude",
             pane_index=get("WATCHDOG_PANE_INDEX"),
-            label=get("WATCHDOG_LABEL") or "claude-watchdog",
+            label=label,
             notify_cmd=get("WATCHDOG_NOTIFY_CMD"),
             max_ctx_tokens=tokens,
             max_ctx_pct=pct,
@@ -491,6 +509,13 @@ class Config:
             forced_clear_msg=get("WATCHDOG_FORCED_CLEAR_MSG") or DEFAULT_FORCED,
             refusal_re=refusal_re,
             grant_as=get("WATCHDOG_GRANT_AS"),
+            watchd_check=Path(watchd_check).expanduser() if watchd_check else None,
+            # Where a checkout loaded with --plugin-dir keeps its data, as
+            # watchd-check assumes; an installed plugin's folder is named
+            # after its marketplace.
+            watchd_data=(Path(watchd_data).expanduser() if watchd_data
+                         else project_dir.parent.parent / "plugins" / "data" / "watchd-inline"),
+            state_dir=Path(state_dir).expanduser() if state_dir else default_state_dir(env, label),
         )
 
     def ctx_limit(self, model: str) -> int:
@@ -519,9 +544,107 @@ class Config:
         return self.resume_prompt
 
 
+# --- watchd ------------------------------------------------------------------
+
+# watchd is a Claude Code plugin that runs a session's event watches and its
+# schedule from inside the session. A plugin reload can leave its module dead
+# in a session that lives on, deaf to its watches. The session that ticks a
+# schedule board holds the board's lease and beats it every tick, and watchd's
+# scripts/watchd-check reads that from outside: a lease whose process runs but
+# whose beat is the plugin's LEASE_MS old or older is DEAD. The rule lives in
+# that script alone: the watchdog runs it and reads its line for this session.
+DEAD = "DEAD"
+RELOAD = "/reload-plugins"
+# The plugin's own number, where watchd-check reads it.
+LEASE_MS = re.compile(r"^export const LEASE_MS = ([0-9_]+)", re.MULTILINE)
+
+
+def watchd_slug(path: str) -> str:
+    """The name watchd gives a directory's board and state file."""
+    return re.sub(r"[^A-Za-z0-9._-]", "-", path)
+
+
+class CheckFailed(Exception):
+    pass
+
+
+@dataclass
+class Verdict:
+    word: str   # ok | DEAD | gone | free | ?, as watchd-check prints them
+    line: str   # its whole line for this session's board
+
+
+class Watchd:
+    """This session's watchd, as watchd-check sees it."""
+
+    def __init__(self, script: Path, data: Path, session_dir: Path, run=subprocess.run):
+        self.script, self.data, self.session_dir = script, data, session_dir
+        self.slug = watchd_slug(str(session_dir))
+        self.output = ""  # watchd-check's last output, every board
+        self._run = run
+        self._lease: float | None = None
+
+    def schedule_ts(self) -> Path:
+        return self.script.resolve().parent.parent / "hooks" / "schedule.ts"
+
+    def lease_sec(self) -> float | None:
+        """LEASE_MS in seconds, read again each time as watchd-check does; the
+        last good reading while the file is unreadable (an update under way)."""
+        try:
+            m = LEASE_MS.search(self.schedule_ts().read_text(encoding="utf-8"))
+        except OSError:
+            m = None
+        if m:
+            self._lease = int(m.group(1).replace("_", "")) / 1000
+        return self._lease
+
+    def check(self) -> Verdict | None:
+        """The verdict on this session's board; None when there is no board.
+        CheckFailed when watchd-check could not say."""
+        try:
+            r = self._run([str(self.script), str(self.data)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=CMD_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise CheckFailed(f"watchd-check did not run: {e!r}") from None
+        self.output = r.stdout
+        for line in r.stdout.splitlines():
+            # "<verdict> <dir, or the board's name when no state file names it>: <detail>"
+            word, _, rest = line.partition(" ")
+            if watchd_slug(rest.strip().partition(": ")[0]) == self.slug:
+                return Verdict(word, " ".join(line.split()))
+        if r.returncode not in (0, 1):  # 1: a board is DEAD, maybe another session's
+            raise CheckFailed(f"watchd-check exited {r.returncode}: {r.stderr.strip()[:200]}")
+        return None
+
+    def missing(self) -> str:
+        return f"no watchd board for {self.session_dir} in {self.data}"
+
+    def files(self) -> list[Path]:
+        """The board, the state file, and a state file left half-written."""
+        state = self.data / "state"
+        try:
+            tmp = sorted(state.glob(f"{self.slug}.json.*.tmp"))
+        except OSError:
+            tmp = []
+        return [self.data / "schedule" / f"{self.slug}.json", state / f"{self.slug}.json", *tmp]
+
+
+def make_watchd(cfg: Config) -> Watchd | None:
+    if cfg.watchd_check is None:
+        return None
+    w = Watchd(cfg.watchd_check, cfg.watchd_data, cfg.session_dir)
+    if w.lease_sec() is None:
+        raise ConfigError(f"WATCHDOG_WATCHD_CHECK: no LEASE_MS in {w.schedule_ts()} "
+                          "(not watchd's scripts/watchd-check?)")
+    return w
+
+
 # --- the watchdog ----------------------------------------------------------
 
 ARMED, WARNED, CLEARING, CLEARED, RESUMING = "armed", "warned", "clearing", "cleared", "resuming"
+# watchd: no incident; DEAD, reload to type; reload typed; gave up, told
+W_WATCH, W_PENDING, W_RELOADED, W_GAVE_UP = "watch", "pending", "reloaded", "gave-up"
+SEND_TRIES = 2      # what did not take is done once more: keys, Enter, a reload
 VERIFY_TRIES = 4    # captures, VERIFY_GAP apart, before deciding keys did not land
 VERIFY_GAP = 1.0
 RESUME_MAX = 300    # seconds to get the resume prompt typed into the new session
@@ -558,10 +681,16 @@ def run_notify(cmd: str | None, label: str, event: str, text: str, log) -> None:
 
 
 class Watchdog:
-    def __init__(self, cfg: Config, clock=time, tmux=None, notify=None, out=None):
+    def __init__(self, cfg: Config, clock=time, tmux=None, notify=None, out=None, watchd=None):
         self.cfg = cfg
         self.clock = clock
         self.tmux = tmux or Tmux()
+        self.watchd: Watchd | None = watchd
+        self.w_phase = W_WATCH
+        self.w_next = float("-inf")     # next watchd-check run
+        self.w_word: str | None = ""    # its last verdict (None: no board), to log changes only
+        self.w_tries = 0                # reloads typed in this incident
+        self.w_evidence: Path | None = None
         self._notify = notify or (lambda event, text: run_notify(
             cfg.notify_cmd, cfg.label, event, text, self.log))
         self._out = out or (lambda line: print(line, flush=True))
@@ -616,6 +745,9 @@ class Watchdog:
         limit = f"{c.max_ctx_pct:g}%" if c.max_ctx_pct is not None else str(c.max_ctx_tokens)
         self.log(f"watching {c.project_dir}, {c.binding()}; max context {limit}, "
                  f"idle {c.idle_sec}s, nudge {c.nudge_sec}s")
+        if self.watchd:
+            self.log(f"watchd: board {self.watchd.slug} in {self.watchd.data}, checked every "
+                     f"{self.watchd.lease_sec():g}s by {self.watchd.script}")
         while True:
             try:
                 self.tick()
@@ -640,6 +772,8 @@ class Watchdog:
         if self.session is not None:
             state = self.session.current(now)
             getattr(self, "_" + self.phase)(now, state)
+            if self.watchd is not None:
+                self._watchd(now, state)
         if not self._attempted:
             self.blocked_since = None
 
@@ -793,6 +927,118 @@ class Watchdog:
         if not text or self._type(text, "resume prompt"):
             self._enter(ARMED, now)
 
+    # watchd: one incident runs from DEAD to any other verdict. Checked once a
+    # lease period, the plugin's own: what DEAD is measured in. Evidence first,
+    # then /reload-plugins, then a look one lease period after it went in.
+
+    def _watchd(self, now: float, state: str) -> None:
+        w = self.watchd
+        if now >= self.w_next:
+            self.w_next = now + w.lease_sec()
+            try:
+                verdict = w.check()
+            except CheckFailed as e:  # says nothing about watchd: no step either way
+                self.note("w-check", str(e))
+            else:
+                self.note("w-check", None)
+                word = verdict.word if verdict else None
+                if word != self.w_word:
+                    self.w_word = word
+                    self.log(f"watchd: {verdict.line if verdict else w.missing()}")
+                self._verdict(now, verdict)
+        if self.w_phase == W_PENDING:
+            self._reload(now, state)
+
+    def _verdict(self, now: float, verdict: Verdict | None) -> None:
+        word = verdict.word if verdict else None
+        if word != DEAD:  # gone, free, ? or no board: the next session takes over
+            if self.w_phase == W_PENDING:
+                self.log(f"watchd {word or 'board gone'} before {RELOAD} went in: standing down")
+            elif self.w_phase != W_WATCH:
+                self.log("watchd revived" if word == "ok" else f"watchd {word or 'board gone'}: incident over")
+            self.w_phase = W_WATCH
+            self._said.pop("w-wait", None)
+            return
+        if self.w_phase == W_WATCH:
+            self.w_tries = 0
+            self._watchd_dead(now, verdict)
+        elif self.w_phase == W_RELOADED:
+            if self.w_tries < SEND_TRIES:
+                self.log(f"watchd still DEAD a lease period after {RELOAD}: once more")
+                self._watchd_dead(now, verdict)
+            else:
+                self.w_phase = W_GAVE_UP
+                self.notify("watchd-dead", f"{self.cfg.label}: watchd in {self.watchd.session_dir} still "
+                            f"DEAD after {self.w_tries}x {RELOAD} ({verdict.line}); "
+                            f"evidence in {self.w_evidence}")
+        # pending or given up: still DEAD, nothing new to do
+
+    def _watchd_dead(self, now: float, verdict: Verdict) -> None:
+        """Keep the evidence before anything is typed: the reload rewrites the board."""
+        self.w_evidence = self._keep_evidence(now, verdict)
+        self.log(f"watchd DEAD: evidence in {self.w_evidence}" if self.w_evidence
+                 else "watchd DEAD: no evidence kept (see above), reloading anyway")
+        self.w_phase = W_PENDING
+
+    def _reload(self, now: float, state: str) -> None:
+        # The /clear's guards: no clear under way, nothing typed this tick, the
+        # turn over; _type checks the pane and escalates as it does for /clear.
+        if self.phase != ARMED:
+            self.note("w-wait", f"{RELOAD} waiting: a /clear is under way ({self.phase})")
+        elif not self._attempted:
+            if state != IDLE:
+                self.note("w-wait", f"{RELOAD} waiting for the turn to end")
+            elif self._type(RELOAD, f"{RELOAD} (watchd DEAD)"):
+                self.w_tries += 1
+                self.w_phase = W_RELOADED
+                self.w_next = self.clock.time() + self.watchd.lease_sec()
+                self._said.pop("w-wait", None)
+
+    def _keep_evidence(self, now: float, verdict: Verdict) -> Path | None:
+        """Copy the board, the state file and the session's debug log, mtimes
+        kept, with the pane and watchd-check's output, into a dated directory."""
+        root = self.cfg.state_dir or default_state_dir(os.environ, self.cfg.label)
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(now))
+        d, n = root / f"watchd-{stamp}", 1
+        while d.exists():
+            n += 1
+            d = root / f"watchd-{stamp}-{n}"
+        try:
+            d.mkdir(parents=True, mode=0o700)
+        except OSError as e:
+            self.log(f"watchd evidence: cannot create {d}: {e}")
+            return None
+
+        def when(t: float) -> str:
+            return time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(t))
+
+        manifest = [f"{when(now)}  kept by {self.cfg.label} before {RELOAD} #{self.w_tries + 1}",
+                    f"watchd-check: {verdict.line}",
+                    f"transcript: {self.session.path if self.session else 'none'}"]
+        debug = self.cfg.project_dir.parent.parent / "debug"
+        sources = [(p, p.parent.name) for p in self.watchd.files()]
+        if self.session:  # watchd logs to Claude Code's debug log, when debug is on
+            sources.append((debug / f"{self.session.path.stem}.txt", "debug"))
+        for src, sub in sources:
+            try:
+                mtime = src.stat().st_mtime
+                (d / sub).mkdir(exist_ok=True)
+                shutil.copy2(src, d / sub / src.name)
+                manifest.append(f"{when(mtime)}  {src}")
+            except OSError as e:
+                manifest.append(f"{'not kept':25}  {src}: {e.strerror or e}")
+        pane, why = find_pane(self.cfg, self.tmux)
+        screen = self.tmux.capture(pane) if pane else None
+        texts = {"watchd-check.txt": self.watchd.output,
+                 "pane.txt": screen if screen is not None else f"no pane: {why or 'capture failed'}\n",
+                 "MANIFEST": "\n".join(manifest) + "\n"}
+        try:
+            for name, text in texts.items():
+                (d / name).write_text(text, encoding="utf-8")
+        except OSError as e:
+            self.log(f"watchd evidence: writing {d}: {e}")
+        return d
+
     # typing
 
     def _type(self, text: str, what: str, escalate: bool = True) -> bool:
@@ -832,7 +1078,7 @@ class Watchdog:
         unsubmitted. A newline would submit early, so newlines become spaces."""
         text = " ".join(text.split())
         needle = _squash(text)[:40]
-        for _ in range(2):
+        for _ in range(SEND_TRIES):
             if not self.tmux.type(pane, text):
                 self.log(f"{what}: tmux send-keys failed on {pane}")
                 return False
@@ -845,7 +1091,7 @@ class Watchdog:
             self.log(f"{what}: the keys never showed in the input box, typing again")
         else:
             return False
-        for _ in range(2):
+        for _ in range(SEND_TRIES):
             self.tmux.key(pane, "Enter")
             view = self._settle(pane, lambda v: needle not in _squash(v.typed))
             if needle not in _squash(view.typed):
@@ -865,7 +1111,7 @@ class Watchdog:
         return view
 
 
-def status(cfg: Config, tmux, now: float) -> list[str]:
+def status(cfg: Config, tmux, now: float, watchd: Watchd | None = None) -> list[str]:
     """One look, measured now: the same reading the watch loop acts on."""
     lines = []
     try:
@@ -890,6 +1136,12 @@ def status(cfg: Config, tmux, now: float) -> list[str]:
         raw = tmux.capture(pane)
         block = "cannot read it" if raw is None else PaneView.parse(raw).blocker()
         lines.append(f"pane: {pane}, " + (block or "ready (input box empty, not busy, no dialog)"))
+    if watchd is not None:
+        try:
+            verdict = watchd.check()
+            lines.append(f"watchd: {verdict.line if verdict else watchd.missing()}")
+        except CheckFailed as e:
+            lines.append(f"watchd: {e}")
     return lines
 
 
@@ -900,13 +1152,14 @@ def main(argv: list[str] | None = None) -> int:
         return 64
     try:
         cfg = Config.from_env(os.environ)
+        watchd = make_watchd(cfg)
     except ConfigError as e:
         print(f"claude-watchdog: {e}", file=sys.stderr)
         return 2
     if argv == ["status"]:
-        print("\n".join(status(cfg, Tmux(), time.time())))
+        print("\n".join(status(cfg, Tmux(), time.time(), watchd)))
         return 0
-    return Watchdog(cfg).run()
+    return Watchdog(cfg, watchd=watchd).run()
 
 
 if __name__ == "__main__":

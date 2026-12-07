@@ -3,7 +3,11 @@ fake tmux. Record shapes are the ones Claude Code writes to its transcripts;
 screens are the ones it renders in a pane."""
 
 import json
+import os
 import re
+import shutil
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -295,7 +299,7 @@ class Rig:
     By default the session answers every prompt with one quick turn, and a
     /clear starts a new transcript, as Claude Code does."""
 
-    def __init__(self, tmp_path, history="", **cfg):
+    def __init__(self, tmp_path, history="", watchd=None, **cfg):
         self.dir = tmp_path / "transcripts"
         self.dir.mkdir()
         self.file = self.dir / "s0.jsonl"
@@ -306,9 +310,12 @@ class Rig:
         self.tmux = FakeTmux(self.pane, on_submit=self._submitted)
         self.notes, self.logs = [], []
         self.on_prompt = lambda text: self.write(turn())
+        self.on_reload = lambda: None
+        cfg.setdefault("state_dir", tmp_path / "wstate")
         self.cfg = wd.Config(session_dir=Path("/work/session"), project_dir=self.dir, **cfg)
         self.wd = wd.Watchdog(self.cfg, clock=self.clock, tmux=self.tmux, out=self.logs.append,
-                              notify=lambda event, text: self.notes.append((event, text)))
+                              notify=lambda event, text: self.notes.append((event, text)),
+                              watchd=watchd)
         self.start = self.clock.now
 
     def write(self, *lines):
@@ -324,6 +331,9 @@ class Rig:
         if text == "/clear":
             self.new_transcript()
             self.write(dequeue(), local_command("/clear"))
+        elif text == wd.RELOAD:  # a local command: no turn, the plugins load again
+            self.write(local_command(wd.RELOAD))
+            self.on_reload()
         else:
             self.on_prompt(text)
 
@@ -643,3 +653,232 @@ def test_notify_command_gets_the_text_on_stdin(tmp_path):
     wd.run_notify("exit 3", "w", "escalate", "help", logs.append)
     assert logs and "exited 3" in logs[0]
     wd.run_notify(None, "w", "escalate", "help", logs.append)
+
+
+# --- watchd: a dead watchd gets the evidence kept, then /reload-plugins ----------
+
+LEASE = 90.0
+
+
+class FakeBoard(wd.Watchd):
+    """watchd's data folder in a temporary directory, with this session's board
+    and state file, and watchd-check standing in as its line for the board,
+    written from `verdict` (None: no line, the board is not there)."""
+
+    def __init__(self, tmp_path, verdict="ok", session_dir="/work/session"):
+        plugin = tmp_path / "plugin"
+        (plugin / "scripts").mkdir(parents=True)
+        (plugin / "hooks").mkdir()
+        (plugin / "hooks" / "schedule.ts").write_text(
+            "export const LATE_MS = 5 * MINUTE\n"
+            "export const LEASE_MS = 90_000          // one session per directory ticks the board\n")
+        data = tmp_path / "data"
+        super().__init__(plugin / "scripts" / "watchd-check", data, Path(session_dir), run=self._check)
+        (data / "schedule").mkdir(parents=True)
+        (data / "state").mkdir()
+        self.board = data / "schedule" / f"{self.slug}.json"
+        self.state = data / "state" / f"{self.slug}.json"
+        self.board.write_text('{"tasks": [], "cronFired": {}, "lease": {"owner": "pid 100", "beat": 1}}\n')
+        self.state.write_text(json.dumps({"dir": session_dir, "pid": 100}) + "\n")
+        os.utime(self.board, (1_700_000_000, 1_700_000_000))
+        self.verdict = verdict
+        self.runs = 0
+        self.fail = None
+
+    def _check(self, argv, **kw):
+        self.runs += 1
+        assert argv == [str(self.script), str(self.data)]
+        if self.fail:
+            raise self.fail
+        lines = ["ok   /other/session: pid 7, beat 2s ago; 1 watch processes"]
+        if self.verdict is not None:
+            lines.append(f"{self.verdict:<4} {self.session_dir}: pid 100, beat 95s ago; 3 watch processes")
+        return subprocess.CompletedProcess(argv, int(self.verdict == "DEAD"), "\n".join(lines) + "\n", "")
+
+
+def evidence(r):
+    root = r.cfg.state_dir
+    return sorted(root.glob("watchd-*")) if root.exists() else []
+
+
+def test_watchd_ok_is_checked_once_a_lease_period_and_left_alone(tmp_path):
+    board = FakeBoard(tmp_path)
+    r = Rig(tmp_path, history=turn(), watchd=board)
+    r.run(600)
+    assert r.sent == [] and r.notes == [] and evidence(r) == []
+    assert board.runs == 7  # at 0, 90, ... 540: the plugin's LEASE_MS, not a number of ours
+    assert board.lease_sec() == LEASE
+    assert sum("watchd: ok /work/session: pid 100" in line for line in r.logs) == 1
+
+
+def test_watchd_dead_keeps_the_evidence_then_reloads_and_revives(tmp_path):
+    board = FakeBoard(tmp_path, verdict="DEAD")
+    r = Rig(tmp_path, history=turn(), watchd=board)
+
+    def reloaded():  # the evidence was kept before the reload went in
+        assert len(evidence(r)) == 1
+        board.verdict = "ok"
+    r.on_reload = reloaded
+    r.run(10)
+    assert r.sent == [wd.RELOAD] and r.notes == []
+    [d] = evidence(r)
+    assert [line for line in r.logs if "evidence in" in line] == [line for line in r.logs if str(d) in line]
+    assert (d / "schedule" / board.board.name).read_text() == board.board.read_text()
+    assert (d / "schedule" / board.board.name).stat().st_mtime == 1_700_000_000  # the beat's age, kept
+    assert (d / "state" / board.state.name).read_text() == board.state.read_text()
+    assert "DEAD /work/session" in (d / "watchd-check.txt").read_text()
+    assert "❯" in (d / "pane.txt").read_text()
+    manifest = (d / "MANIFEST").read_text()
+    assert "watchd-check: DEAD /work/session" in manifest and str(r.file) in manifest
+    assert "not kept" in manifest and "debug" in manifest  # debug off: no log, and it says so
+    # Judged one lease period after the reload, not before.
+    r.run(LEASE - 10)
+    assert not any("watchd revived" in line for line in r.logs)
+    r.run(20)
+    assert any(line.endswith("watchd revived") for line in r.logs)
+    assert r.wd.w_phase == wd.W_WATCH and r.sent == [wd.RELOAD] and r.notes == []
+
+
+def test_watchd_still_dead_after_the_retries_alerts_once_per_incident(tmp_path):
+    board = FakeBoard(tmp_path, verdict="DEAD")
+    r = Rig(tmp_path, history=turn(), watchd=board)
+    r.run(LEASE * 20)
+    assert r.sent == [wd.RELOAD] * wd.SEND_TRIES
+    assert [e for e, _ in r.notes] == ["watchd-dead"]
+    assert f"still DEAD after {wd.SEND_TRIES}x {wd.RELOAD}" in r.notes[0][1]
+    assert len(evidence(r)) == wd.SEND_TRIES and str(evidence(r)[-1]) in r.notes[0][1]
+    board.verdict = "ok"
+    r.run(LEASE + 2)
+    assert any(line.endswith("watchd revived") for line in r.logs)
+    board.verdict = "DEAD"  # a new incident: reloads again, and this time it takes
+    r.on_reload = lambda: setattr(board, "verdict", "ok")
+    r.run(LEASE * 3)
+    assert r.sent == [wd.RELOAD] * (wd.SEND_TRIES + 1) and len(r.notes) == 1
+
+
+def test_watchd_reload_waits_while_someone_types(tmp_path):
+    board = FakeBoard(tmp_path, verdict="DEAD")
+    r = Rig(tmp_path, history=turn(), watchd=board, escalate_sec=300)
+    r.on_reload = lambda: setattr(board, "verdict", "ok")
+    r.pane.typed = "half a sente"
+    r.run(LEASE * 5)
+    assert r.sent == [] and r.notes == [] and r.pane.typed == "half a sente"
+    assert any("someone is typing" in line for line in r.logs)
+    assert len(evidence(r)) == 1  # kept once, at the start of the incident
+    r.pane.typed = ""
+    r.run(10)
+    assert r.sent == [wd.RELOAD]
+
+
+def test_watchd_reload_waits_for_the_turn_and_a_clear(tmp_path):
+    board = FakeBoard(tmp_path, verdict="DEAD")
+    r = Rig(tmp_path, history=prompt() + tool_use(), watchd=board)
+    r.run(60)
+    assert r.sent == []  # a turn runs
+    r.on_prompt = lambda text: r.write(prompt(text), tool_use())  # the warning's turn runs on
+    r.run(10, [(1, lambda: r.write(tool_result(), reply("end_turn", ctx=OVER), turn_end()))])
+    assert r.wd.phase == wd.WARNED and len(r.sent) == 1 and is_warning(r.sent[0])
+    r.on_prompt = lambda text: r.write(turn())
+    r.run(20, [(1, lambda: r.write(reply("end_turn"), turn_end()))])
+    # The whole clear first, resume prompt included, then the reload.
+    assert r.clears() == ["/clear"] and r.sent[2].startswith("Resumed") and r.sent[3:] == [wd.RELOAD]
+
+
+def test_watchd_reload_into_a_dialog_escalates_as_a_clear_does(tmp_path):
+    board = FakeBoard(tmp_path, verdict="DEAD")
+    r = Rig(tmp_path, history=turn(), watchd=board, escalate_sec=300)
+    r.on_reload = lambda: setattr(board, "verdict", "ok")
+    r.pane.screen = PERMISSION
+    r.run(400)
+    assert r.sent == [] and [e for e, _ in r.notes] == ["escalate"]
+    r.pane.screen = None
+    r.run(10)
+    assert r.sent == [wd.RELOAD] and [e for e, _ in r.notes] == ["escalate", "recovered"]
+
+
+@pytest.mark.parametrize("verdict", ["gone", "free", "?", None])
+def test_watchd_not_dead_is_left_alone(tmp_path, verdict):
+    board = FakeBoard(tmp_path, verdict=verdict)
+    r = Rig(tmp_path, history=turn(), watchd=board)
+    r.run(LEASE * 4)
+    assert r.sent == [] and r.notes == [] and evidence(r) == []
+    if verdict is None:
+        assert any("no watchd board for /work/session" in line for line in r.logs)
+
+
+def test_watchd_check_failing_changes_nothing(tmp_path):
+    board = FakeBoard(tmp_path, verdict="DEAD")
+    r = Rig(tmp_path, history=turn(), watchd=board)
+    r.run(10)
+    assert r.sent == [wd.RELOAD] and r.wd.w_phase == wd.W_RELOADED
+    board.fail = subprocess.TimeoutExpired("watchd-check", 10)
+    r.run(LEASE * 3)
+    assert r.wd.w_phase == wd.W_RELOADED and r.sent == [wd.RELOAD] and r.notes == []
+    assert any("watchd-check did not run" in line for line in r.logs)
+
+
+def test_watchd_check_output_is_read_for_this_session_only():
+    def check(out, rc=0, session="/srv/my.bot"):
+        run = lambda argv, **kw: subprocess.CompletedProcess(argv, rc, out, "boom")
+        return wd.Watchd(Path("/x/scripts/watchd-check"), Path("/d"), Path(session), run=run).check()
+    out = ("DEAD /srv/other: pid 9, beat 200s ago; 0 watch processes\n"
+           "ok   /srv/my.bot: pid 12, beat 3s ago; 4 watch processes\n")
+    v = check(out, rc=1)
+    assert v.word == "ok" and v.line == "ok /srv/my.bot: pid 12, beat 3s ago; 4 watch processes"
+    # No state file to name the directory: the board's own name.
+    assert check("free -srv-my.bot: no lease\n").word == "free"
+    assert check("?    -srv-my.bot: pid x1, beat 3s ago\n").word == "?"
+    assert check(out, rc=1, session="/srv/nobody") is None
+    with pytest.raises(wd.CheckFailed):
+        check("", rc=2)
+
+
+# The real watchd-check against a board made up here: point WATCHD_CHECK at
+# watchd's scripts/watchd-check (or put it on PATH). Linux only: it reads /proc.
+REAL_CHECK = os.environ.get("WATCHD_CHECK") or shutil.which("watchd-check")
+
+
+@pytest.mark.skipif(not (REAL_CHECK and Path("/proc/1/stat").exists() and shutil.which("jq")),
+                    reason="needs watchd's scripts/watchd-check (WATCHD_CHECK), /proc and jq")
+def test_real_watchd_check_on_a_made_up_board(tmp_path):
+    w = wd.Watchd(Path(REAL_CHECK), tmp_path, Path("/work/session"))
+    lease = w.lease_sec()
+    assert lease
+    (tmp_path / "schedule").mkdir()
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / f"{w.slug}.json").write_text('{"dir": "/work/session"}\n')
+    other = {"tasks": [], "cronFired": {}, "lease": {"owner": "pid 1", "beat": 1}}
+    (tmp_path / "schedule" / "-work-other.json").write_text(json.dumps(other))  # someone else's, DEAD
+
+    def board(**lease_):
+        b = {"tasks": [], "cronFired": {}, **({"lease": lease_} if lease_ else {})}
+        (tmp_path / "schedule" / f"{w.slug}.json").write_text(json.dumps(b))
+        return w.check()
+    now = int(time.time() * 1000)
+    no_such_pid = int(Path("/proc/sys/kernel/pid_max").read_text()) + 1
+    # pid 1 runs, and started before any beat: the beat's age decides.
+    assert board(owner="pid 1", beat=now).word == "ok"
+    assert board(owner="pid 1", beat=now - int(lease * 1000) - 1000).word == "DEAD"
+    assert board(owner=f"pid {no_such_pid}", beat=now - int(lease * 1000) - 1000).word == "gone"
+    assert board().word == "free"
+    assert board(owner="pid x1", beat=now).word == "?"
+    assert "/work/session" in board(owner="pid 1", beat=now).line
+
+
+def test_watchd_config(tmp_path):
+    c = wd.Config.from_env({"WATCHDOG_SESSION_DIR": "/opt/bot", "WATCHDOG_LABEL": "w",
+                            "XDG_STATE_HOME": str(tmp_path)})
+    assert c.watchd_check is None and wd.make_watchd(c) is None
+    assert c.state_dir == tmp_path / "claude-watchdog" / "w"
+    c = wd.Config.from_env({"WATCHDOG_SESSION_DIR": "/opt/bot", "WATCHDOG_WATCHD_CHECK": "/p/scripts/watchd-check"})
+    assert c.watchd_data == Path.home() / ".claude/plugins/data/watchd-inline"
+    with pytest.raises(wd.ConfigError, match="LEASE_MS"):  # not watchd's script: refused at start
+        wd.make_watchd(c)
+    with pytest.raises(wd.ConfigError, match="WATCHDOG_SESSION_DIR"):
+        wd.Config.from_env({"WATCHDOG_PROJECT_DIR": "/x", "WATCHDOG_WINDOW": "w",
+                            "WATCHDOG_WATCHD_CHECK": "/p/scripts/watchd-check"})
+    board = FakeBoard(tmp_path)
+    c = wd.Config.from_env({"WATCHDOG_SESSION_DIR": "/work/session", "WATCHDOG_WATCHD_CHECK": str(board.script),
+                            "WATCHDOG_WATCHD_DATA": str(board.data)})
+    w = wd.make_watchd(c)
+    assert w.lease_sec() == LEASE and w.files()[:2] == [board.board, board.state]

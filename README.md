@@ -5,7 +5,8 @@
 Keeps one long-lived [Claude Code](https://docs.claude.com/en/docs/claude-code) session usable from
 outside. It reads the session's transcript and its tmux pane, and types `/clear` and then a resume
 prompt into the pane when the session is stuck on a refusal, has read too much context, or has been
-idle too long. It can also nudge an idle session back into a turn.
+idle too long. It can also nudge an idle session back into a turn, and revive the session's
+[watchd](https://github.com/vjt/claude-watchd) plugin when it dies inside a session that does not.
 
 One Python file, standard library only. One instance per session, configured by environment.
 
@@ -102,14 +103,41 @@ one match is refused rather than guessed.
 
 **Notifications.** `WATCHDOG_NOTIFY_CMD` runs through `sh -c` with the text on stdin and
 `WATCHDOG_EVENT` and `WATCHDOG_LABEL` in its environment. Events: `forced-clear` (a refusal clear),
-`escalate` (a clear blocked for `WATCHDOG_ESCALATE_SEC`: no pane, a dialog, no input box),
-`recovered`, `clear-lost`, `clear-abandoned`. Unset, they are only logged. Anything that routes
-on the event belongs in a script of yours:
+`escalate` (a clear or a reload blocked for `WATCHDOG_ESCALATE_SEC`: no pane, a dialog, no input
+box), `recovered`, `clear-lost`, `clear-abandoned`, `watchd-dead` (see below). Unset, they are only
+logged. Anything that routes on the event belongs in a script of yours:
 
 ```sh
 WATCHDOG_NOTIFY_CMD="logger -t claude-watchdog"
 WATCHDOG_NOTIFY_CMD=/home/me/bin/watchdog-notify     # reads $WATCHDOG_EVENT and stdin
 ```
+
+## Reviving watchd
+
+[watchd](https://github.com/vjt/claude-watchd) runs a session's event watches and its schedule
+from inside the session, as a plugin module. A plugin reload can leave that module dead while the
+session lives on: no error on screen, the session just stops hearing its watches. The fix is
+`/reload-plugins` typed into the session, which is the watchdog's trade, so it does it instead of
+asking a person to notice.
+
+Set `WATCHDOG_WATCHD_CHECK` to watchd's `scripts/watchd-check`. The watchdog runs it and reads its
+line for the board of `WATCHDOG_SESSION_DIR`; the rule stays in that script. DEAD there means the
+lease's process runs but its beat is `LEASE_MS` old or older, the plugin's own number. The watchdog
+reads that number where the script does (`hooks/schedule.ts`) and uses it for its own timing:
+
+- **Check** once a lease period. `ok`, `gone`, `free`, `?` or no board: nothing to do (a session
+  that ended leaves the board to the next one in that directory).
+- **DEAD: keep the evidence first.** The reload rewrites the board and the state file, so before
+  anything is typed it copies them (and a half-written state file, and the session's Claude Code
+  debug log, where watchd logs, if debug is on), modification times kept, with the pane's screen,
+  watchd-check's output and a `MANIFEST` of times and sources, into
+  `WATCHDOG_STATE_DIR/watchd-<time>/`, and logs where.
+- **Reload.** `/reload-plugins` goes in under the same guards as `/clear`: no clear under way, the
+  turn over, the input box empty, no dialog, and the same escalation when the pane stays blocked.
+- **Look again** one lease period after it went in. `ok`: logs `watchd revived`. Still DEAD: what
+  did not take is done once more, as with keys that did not land (evidence again, reload again).
+  Still DEAD after that: one `watchd-dead` notification for the incident, and no more reloads
+  until the verdict changes. Any verdict but DEAD ends the incident.
 
 ## Configuration
 
@@ -145,6 +173,9 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 | `WATCHDOG_NOTIFY_CMD` | | notification command; unset = log only |
 | `WATCHDOG_LABEL` | `claude-watchdog` | name in notifications |
 | `WATCHDOG_GRANT_AS` | | see below |
+| `WATCHDOG_WATCHD_CHECK` | | watchd's `scripts/watchd-check`; set, it revives a dead watchd (needs `WATCHDOG_SESSION_DIR`) |
+| `WATCHDOG_WATCHD_DATA` | `~/.claude/plugins/data/watchd-inline` | watchd's data folder (`CLAUDE_PLUGIN_DATA`); an installed plugin's is named after its marketplace |
+| `WATCHDOG_STATE_DIR` | `$XDG_STATE_HOME/claude-watchdog/<label>` | where watchd evidence is kept (`~/.local/state` without `XDG_STATE_HOME`) |
 
 **Another user's session.** The watchdog must run as the tmux server's owner. To watch a session
 that runs as another user, give the watchdog's user read access to that user's transcript
@@ -164,6 +195,7 @@ transcript `0600`, which masks the inherited ACL, and the watchdog raises the ma
 
 ```sh
 python3 -m pytest
+WATCHD_CHECK=~/code/claude-watchd/scripts/watchd-check python3 -m pytest   # also the real watchd-check
 ```
 
 ## License
