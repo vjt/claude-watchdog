@@ -2,11 +2,13 @@
 fake tmux. Record shapes are the ones Claude Code writes to its transcripts;
 screens are the ones it renders in a pane."""
 
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -247,6 +249,8 @@ class FakeTmux:
         self.submitted = []
         self.on_submit = on_submit
         self.procs = []
+        self.keys = []          # every type() and key(), in order
+        self.on_dialog_key = None  # (pane, key) for keys sent while a fixed screen shows
 
     def _p(self, pane):
         return next(p for p in self.list if p.row["id"] == pane)
@@ -262,6 +266,11 @@ class FakeTmux:
 
     def type(self, pane, text):
         p = self._p(pane)
+        self.keys.append(("type", text))
+        if p.screen is not None:  # a dialog, or a screen without the box: not the box's text
+            if self.on_dialog_key:
+                self.on_dialog_key(p, text)
+            return True
         if p.swallow:
             p.swallow -= 1
         else:
@@ -270,6 +279,11 @@ class FakeTmux:
 
     def key(self, pane, key):
         p = self._p(pane)
+        self.keys.append(("key", key))
+        if p.screen is not None:
+            if self.on_dialog_key:
+                self.on_dialog_key(p, key)
+            return True
         if key == "C-u":
             p.typed = ""
         elif key == "Enter" and p.typed:
@@ -308,15 +322,18 @@ class Rig:
         self.clock = Clock()
         self.pane = FakePane()
         self.tmux = FakeTmux(self.pane, on_submit=self._submitted)
-        self.notes, self.logs = [], []
+        self.notes, self.logs, self.extras = [], [], []
         self.on_prompt = lambda text: self.write(turn())
         self.on_reload = lambda: None
         cfg.setdefault("state_dir", tmp_path / "wstate")
         self.cfg = wd.Config(session_dir=Path("/work/session"), project_dir=self.dir, **cfg)
         self.wd = wd.Watchdog(self.cfg, clock=self.clock, tmux=self.tmux, out=self.logs.append,
-                              notify=lambda event, text: self.notes.append((event, text)),
-                              watchd=watchd)
+                              notify=self._noted, watchd=watchd)
         self.start = self.clock.now
+
+    def _noted(self, event, text, extra=None):
+        self.notes.append((event, text))
+        self.extras.append(extra)
 
     def write(self, *lines):
         with self.file.open("a") as f:
@@ -790,10 +807,11 @@ def test_watchd_reload_into_a_dialog_escalates_as_a_clear_does(tmp_path):
     r.on_reload = lambda: setattr(board, "verdict", "ok")
     r.pane.screen = PERMISSION
     r.run(400)
-    assert r.sent == [] and [e for e, _ in r.notes] == ["escalate"]
+    assert r.sent == [] and [e for e, _ in r.notes] == ["dialog", "escalate"]
     r.pane.screen = None
     r.run(10)
-    assert r.sent == [wd.RELOAD] and [e for e, _ in r.notes] == ["escalate", "recovered"]
+    assert r.sent == [wd.RELOAD]
+    assert [e for e, _ in r.notes] == ["dialog", "escalate", "dialog-gone", "recovered"]
 
 
 @pytest.mark.parametrize("verdict", ["gone", "free", "?", None])
@@ -882,3 +900,400 @@ def test_watchd_config(tmp_path):
                             "WATCHDOG_WATCHD_DATA": str(board.data)})
     w = wd.make_watchd(c)
     assert w.lease_sec() == LEASE and w.files()[:2] == [board.board, board.state]
+
+
+# --- dialogs: read off real screens, announced once while they show --------------
+# The fixtures are panes captured with `tmux capture-pane -p` from Claude Code
+# 2.1.346 (paths and replies made neutral, lengths kept).
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def fixture(name):
+    return (FIXTURES / f"{name}.txt").read_text()
+
+
+@pytest.mark.parametrize("name, title, numbered, cursor, labels", [
+    ("perm-bash", "Bash command", True, 1, ["Yes", None, "Yes, and switch to auto mode · auto mode handles "
+                                            "these prompts for you", "No"]),
+    ("perm-bash-narrow", "Bash command", True, 1, ["Yes", "Yes, and always allow access to", None, "No"]),
+    ("perm-write", "Create file", True, 1, ["Yes", None, "No"]),
+    ("ask", "Ask · Color", True, 1, ["Red", "Green", "Blue", "Type something else"]),
+    ("ask-multi", "Ask  Size   Shape   Submit", True, 1, ["Small", "Large", "Type something else"]),
+    ("ask-multiselect", "Ask  Size ✔   Shape   Submit", True, 1,
+     ["[ ] Circle", "[ ] Square", "[ ] Type something else"]),
+    ("ask-submit", "Ask  Size ✔   Shape ✔   Submit", True, 1, ["Submit answers", "Cancel"]),
+    ("trust", "Accessing workspace:", False, 1, ["No, exit", "Yes, I trust this folder"]),
+    ("trust-cursor2", "Accessing workspace:", False, 2, ["No, exit", "Yes, I trust this folder"]),
+    ("model-picker", "Select model", True, 5, [None] * 5),
+])
+def test_dialog_parsed_from_captured_screens(name, title, numbered, cursor, labels):
+    text = fixture(name)
+    d = wd.Dialog.parse(text)
+    assert (d.title, d.numbered, d.cursor) == (title, numbered, cursor)
+    assert [o.n for o in d.options] == list(range(1, len(labels) + 1))
+    assert all(want is None or o.label == want for o, want in zip(d.options, labels))
+    assert re.fullmatch(r"[0-9a-f]{64}", d.id)
+    assert "❯" not in "".join(d.lines) and not any(set(line) <= set("─╌ ") and line for line in d.lines)
+    view = wd.PaneView.parse(text)
+    assert view.form == d and view.blocker() == "a dialog is open"
+
+
+def test_dialog_lines_hold_the_question_and_every_option():
+    d = wd.Dialog.parse(fixture("perm-bash-narrow"))
+    assert d.lines[:5] == ["Create empty file named y", "", "touch y", "", "Do you want to proceed?"]
+    assert d.lines[5:7] == ["  1. Yes", "  2. Yes, and always allow access to"]
+    assert d.lines[-1] == "  4. No" and "     for you" in d.lines  # wrapped labels stay in lines
+    d = wd.Dialog.parse(fixture("ask"))
+    assert d.lines[0] == "Which color do you prefer?" and d.lines[1:3] == ["  1. Red", "     Red"]
+    assert d.as_dict() == {"id": d.id, "title": "Ask · Color", "lines": d.lines, "options": [
+        {"n": 1, "label": "Red"}, {"n": 2, "label": "Green"}, {"n": 3, "label": "Blue"},
+        {"n": 4, "label": "Type something else"}]}
+
+
+def test_dialog_id_is_its_text_not_the_cursor():
+    ids = {name: wd.Dialog.parse(fixture(name)).id for name in (
+        "trust", "trust-cursor2", "perm-bash", "perm-bash-narrow", "ask", "ask-multi", "ask-multiselect")}
+    assert ids["trust"] == ids["trust-cursor2"]
+    assert len(set(ids.values())) == len(ids) - 1
+    # What scrolled by above the dialog is not the dialog.
+    text = fixture("perm-bash")
+    assert wd.Dialog.parse("● something else entirely\n" + text).id == ids["perm-bash"]
+
+
+@pytest.mark.parametrize("text", [screen(), BUSY, TYPING, QUIET_REPLY, AGENT_VIEW, IDLE_STATUSLINE, ""])
+def test_no_dialog_where_there_is_none(text):
+    assert wd.Dialog.parse(text) is None and wd.PaneView.parse(text).form is None
+
+
+def dialog_of(r):
+    return json.loads(r.extras[-1]["WATCHDOG_DIALOG"])
+
+
+def test_dialog_and_dialog_gone_once_per_dialog(tmp_path):
+    r = Rig(tmp_path, history=turn())
+    r.run(10)
+    assert r.notes == []
+    r.pane.screen = fixture("perm-bash")
+    r.run(60)
+    assert [e for e, _ in r.notes] == ["dialog"]  # once, however many polls see it
+    shown = dialog_of(r)
+    assert shown == wd.Dialog.parse(fixture("perm-bash")).as_dict()
+    assert r.notes[0][1].startswith("claude-watchdog: dialog open in pane %1: Bash command: 1. Yes | 2. Yes, and")
+    r.pane.screen = fixture("ask")  # another one in its place: the first went
+    r.run(10)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone", "dialog"]
+    assert json.loads(r.extras[1]["WATCHDOG_DIALOG"]) == {"id": shown["id"]}
+    assert dialog_of(r)["title"] == "Ask · Color"
+    pane = r.tmux.list.pop()  # a pane that cannot be read says nothing
+    r.run(30)
+    assert len(r.notes) == 3
+    r.tmux.list.append(pane)
+    r.pane.screen = None
+    r.run(10)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone", "dialog", "dialog-gone"]
+    assert r.sent == []
+
+
+def test_dialog_announced_without_a_transcript_and_during_a_clear(tmp_path):
+    r = Rig(tmp_path)
+    r.file.unlink()  # Claude Code asks for folder trust before it writes one
+    r.pane.screen = fixture("trust")
+    r.run(10)
+    assert [e for e, _ in r.notes] == ["dialog"] and dialog_of(r)["options"][1]["label"] == "Yes, I trust this folder"
+    r.pane.screen = None
+    r.file.write_text("")
+    r.on_prompt = lambda text: r.write(prompt(text), tool_use())  # the warning's turn runs on
+    r.run(20, [(4, lambda: r.write(turn(ctx=OVER)))])
+    assert r.wd.phase == wd.WARNED
+    r.pane.screen = fixture("perm-bash")
+    r.run(10)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone", "dialog"]
+
+
+def test_dialog_notification_reaches_the_command(tmp_path):
+    out = tmp_path / "got"
+    wd.run_notify(f'printf "%s|%s|" "$WATCHDOG_EVENT" "$WATCHDOG_DIALOG" > {out}; cat >> {out}',
+                  "w", "dialog", "w: dialog open", lambda line: None, {"WATCHDOG_DIALOG": '{"id": "x"}'})
+    assert out.read_text() == 'dialog|{"id": "x"}|w: dialog open\n'
+
+
+# --- requests: the spool, served on the poll ----------------------------------------
+
+
+def submit(r, req):
+    """A request dropped as `request` drops it: written under a lock that is
+    held while it waits, then renamed in. (the held file, the answer's path)"""
+    spool = r.cfg.state_dir / wd.SPOOL
+    rid = f"{time.time_ns()}-test"
+    tmp = spool / f".{rid}.tmp"
+    f = tmp.open("w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.write(json.dumps(req))
+    f.flush()
+    os.rename(tmp, spool / f"{rid}.json")
+    return f, spool / f"{rid}.result"
+
+
+def ask(r, req, seconds=2):
+    """The answer after one poll (or `seconds` of them)."""
+    held, result = submit(r, req)
+    r.run(seconds)
+    try:
+        return json.loads(result.read_text())
+    finally:
+        held.close()
+
+
+def serving(tmp_path, **kw):
+    r = Rig(tmp_path, **kw)
+    assert r.wd.serve_requests()
+    return r
+
+
+UNSTOP = {"kind": "unstop", "by": "vjt"}
+RESTORED = "[voce] vjt ha ripristinato la sessione dopo l'Esc"
+
+
+def test_unstop_types_the_restore_under_the_guards(tmp_path):
+    r = serving(tmp_path, history=turn())
+    assert ask(r, UNSTOP) == {"ok": True, "why": "typed into pane %1", "exit": 0}
+    assert r.sent == [RESTORED]
+    # A name is one line of printable text: an escape would be a key.
+    r.run(10)
+    assert ask(r, {"kind": "unstop", "by": "a\x1b[Bb\nc\x07"})["ok"]
+    assert r.sent[-1] == "[voce] a[Bb c ha ripristinato la sessione dopo l'Esc"
+
+
+@pytest.mark.parametrize("setup, why", [
+    (lambda r: setattr(r.pane, "typed", "half a sente"), "someone is typing in the input box"),
+    (lambda r: setattr(r.pane, "screen", fixture("perm-bash")), "a dialog is open"),
+    (lambda r: setattr(r.pane, "busy", True), "a turn is running"),
+    (lambda r: r.write(prompt(), tool_use()), "a turn is running"),
+    (lambda r: r.write(prompt(), reply("end_turn")), "a turn is running"),  # ending, not ended yet
+    (lambda r: setattr(r.wd, "phase", wd.WARNED), "a /clear is under way (warned)"),
+])
+def test_unstop_busy_is_an_answer_not_a_wait(tmp_path, setup, why):
+    r = serving(tmp_path, history=turn())
+    r.run(4)
+    setup(r)
+    typed = r.pane.typed
+    # One poll: refused with the reason, nothing typed, and the request gone.
+    assert ask(r, UNSTOP, seconds=r.cfg.poll_sec) == {"ok": False, "why": why, "exit": 2}
+    assert r.pane.typed == typed
+
+    def restored():
+        return [k for _, k in r.tmux.keys if "[voce]" in k]
+    assert restored() == []
+    r.run(60)  # and not later either: the request was answered, not queued
+    assert restored() == [] and list((r.cfg.state_dir / wd.SPOOL).iterdir()) == []
+
+
+def test_nothing_is_typed_without_a_request(tmp_path):
+    r = serving(tmp_path, history=turn())
+    r.run(600)
+    assert r.sent == [] and r.tmux.keys == []
+    # A request whose requester gave up before the poll is nobody's: not served.
+    held, result = submit(r, UNSTOP)
+    held.close()
+    r.run(10)
+    assert r.sent == [] and not result.exists() and list((r.cfg.state_dir / wd.SPOOL).iterdir()) == []
+
+
+def test_requests_wait_until_served(tmp_path):
+    r = Rig(tmp_path, history=turn())  # not serving: the daemon has not opened the spool
+    assert not wd._locked(r.cfg.state_dir / wd.DAEMON_LOCK)
+    assert r.wd.serve_requests() and wd._locked(r.cfg.state_dir / wd.DAEMON_LOCK)
+    other = wd.Watchdog(r.cfg, clock=r.clock, tmux=r.tmux, out=r.logs.append)
+    assert not other.serve_requests()  # one process serves a state dir
+    assert any("is held" in line for line in r.logs)
+
+
+def test_answer_sends_only_the_digit_and_sees_the_dialog_go(tmp_path):
+    r = serving(tmp_path, history=turn())
+    r.pane.screen = fixture("perm-bash")
+    r.run(4)
+    d = dialog_of(r)
+
+    def key(pane, k):
+        if k == "3":
+            pane.screen = None
+    r.tmux.on_dialog_key = key
+    got = ask(r, {"kind": "answer", "dialog": d["id"], "choice": 3, "by": "vjt"})
+    assert got["ok"] and got["exit"] == 0 and "option 3" in got["why"]
+    assert r.tmux.keys == [("type", "3")]
+    r.run(4)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone"] and r.sent == []
+
+
+def test_answer_refuses_a_stale_dialog(tmp_path):
+    r = serving(tmp_path, history=turn())
+    r.pane.screen = fixture("perm-bash")
+    r.run(4)
+    old = dialog_of(r)["id"]
+    r.pane.screen = fixture("perm-bash-narrow")  # the same request, rewrapped: another text
+    r.run(4)
+    req = {"kind": "answer", "dialog": old, "choice": 1, "by": "vjt"}
+    assert ask(r, req) == {"ok": False, "why": "stale", "exit": 2}
+    r.pane.screen = None  # no dialog at all
+    assert ask(r, req) == {"ok": False, "why": "stale", "exit": 2}
+    assert r.tmux.keys == [] and r.sent == []
+
+
+def test_answer_unnumbered_moves_the_selection_then_enter(tmp_path):
+    r = serving(tmp_path, history=turn())
+    r.pane.screen = fixture("trust")
+
+    def key(pane, k):  # folder trust: a digit does nothing, the arrows move
+        if k == "Down":
+            pane.screen = fixture("trust-cursor2")
+        elif k == "Enter" and pane.screen == fixture("trust-cursor2"):
+            pane.screen = None
+    r.tmux.on_dialog_key = key
+    r.run(4)
+    got = ask(r, {"kind": "answer", "dialog": dialog_of(r)["id"], "choice": 2, "by": "vjt"})
+    assert got["ok"] and "Yes, I trust this folder" in got["why"]
+    assert r.tmux.keys == [("key", "Down"), ("key", "Enter")]
+
+
+def test_answer_that_does_not_close_the_dialog_says_so(tmp_path):
+    r = serving(tmp_path, history=turn())
+    r.pane.screen = fixture("ask")
+    r.run(4)
+    got = ask(r, {"kind": "answer", "dialog": dialog_of(r)["id"], "choice": 2, "by": "vjt"}, seconds=10)
+    assert got == {"ok": False, "why": "the dialog is still on screen after the key", "exit": 2}
+    assert r.tmux.keys == [("type", "2")]
+
+
+@pytest.mark.parametrize("req, why", [
+    ({"kind": "unstop"}, 'unstop needs "by"'),
+    ({"kind": "unstop", "by": "\x1b\x07"}, 'unstop needs "by"'),
+    ({"kind": "answer", "choice": 1}, 'answer needs "dialog"'),
+    ({"kind": "answer", "dialog": "x", "choice": "1"}, 'answer needs "choice"'),
+    ({"kind": "answer", "dialog": "x", "choice": True}, 'answer needs "choice"'),
+    ({"kind": "answer", "dialog": "ID", "choice": 7}, "no option 7 in this dialog"),
+    ({"kind": "reboot"}, "unknown kind 'reboot'"),
+    ([1, 2], "not a JSON object"),
+])
+def test_bad_requests_are_errors(tmp_path, req, why):
+    r = serving(tmp_path, history=turn())
+    r.pane.screen = fixture("perm-bash")
+    r.run(4)
+    if isinstance(req, dict) and req.get("dialog") == "ID":
+        req = dict(req, dialog=dialog_of(r)["id"])
+    got = ask(r, req)
+    assert got["ok"] is False and got["exit"] == 1 and got["why"].startswith(why)
+    assert r.tmux.keys == []
+
+
+def test_a_request_cut_short_by_a_restart_is_answered(tmp_path):
+    r = serving(tmp_path, history=turn())
+    spool = r.cfg.state_dir / wd.SPOOL
+    taken = spool / "1-old.taken"  # taken by the previous process, never answered
+    taken.write_text(json.dumps(UNSTOP))
+    with taken.open() as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        r.run(2)
+        got = json.loads((spool / "1-old.result").read_text())
+    assert got == {"ok": False, "why": "the watchdog stopped while handling it: it may have run", "exit": 1}
+    r.run(2)  # its requester left: both go
+    assert list(spool.iterdir()) == [] and r.sent == []
+
+
+# --- request: the command line, against a watchdog serving in a thread -------------
+
+
+@pytest.fixture
+def instance(tmp_path, monkeypatch):
+    """An instance env file under a fake home, and its watchdog serving
+    requests in a thread, polling for real."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    r = Rig(tmp_path, history=turn())
+    conf = tmp_path / "home" / ".config" / "claude-watchdog"
+    conf.mkdir(parents=True)
+    (conf / "bot.env").write_text(
+        f"# the session\nWATCHDOG_PROJECT_DIR={r.dir}\nWATCHDOG_PANE=%1\n"
+        f'WATCHDOG_LABEL="my bot"\nWATCHDOG_STATE_DIR="{r.cfg.state_dir}"\n')
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            r.wd.tick()
+            time.sleep(0.02)
+    assert r.wd.serve_requests()
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    yield r
+    stop.set()
+    t.join()
+
+
+def cli(capsys, *argv):
+    code = wd.main(["request", *argv])
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    return code, json.loads(out)
+
+
+def test_request_round_trip(instance, capsys):
+    code, out = cli(capsys, "--instance", "bot", json.dumps(UNSTOP))
+    assert (code, out) == (0, {"ok": True, "why": "typed into pane %1"})
+    assert instance.sent == [RESTORED]
+    instance.pane.typed = "a draft"
+    code, out = cli(capsys, "--instance", "bot", json.dumps(UNSTOP))
+    assert (code, out) == (2, {"ok": False, "why": "someone is typing in the input box"})
+    assert list((instance.cfg.state_dir / wd.SPOOL).iterdir()) == []  # nothing left behind
+
+
+@pytest.mark.parametrize("argv, why", [
+    (["--instance", "nobody", json.dumps(UNSTOP)], "no instance nobody"),
+    (["--instance", "../bot", json.dumps(UNSTOP)], "'../bot' is not an instance name"),
+    (["--instance", "bot", "{not json"], "the request is not JSON"),
+    (["--instance", "bot", '{"kind": "reboot"}'], "a request is an object whose kind"),
+    (["--instance", "bot"], "usage"),
+    ([json.dumps(UNSTOP)], "usage"),
+])
+def test_request_errors(instance, capsys, argv, why):
+    code, out = cli(capsys, *argv)
+    assert code == 1 and out["ok"] is False and out["why"].startswith(why)
+    assert instance.sent == []
+
+
+def test_request_with_nobody_serving_fails_at_once(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    conf = tmp_path / ".config" / "claude-watchdog"
+    conf.mkdir(parents=True)
+    (conf / "bot.env").write_text(f"WATCHDOG_PROJECT_DIR={tmp_path}\nWATCHDOG_PANE=%1\n"
+                                  f"WATCHDOG_STATE_DIR={tmp_path / 'state'}\n")
+    start = time.monotonic()
+    code, out = cli(capsys, "--instance", "bot", json.dumps(UNSTOP))
+    assert code == 1 and out["why"].startswith("no claude-watchdog serves requests for bot")
+    assert time.monotonic() - start < wd.REQUEST_TIMEOUT
+
+
+def test_request_not_taken_in_time_is_withdrawn(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    r = Rig(tmp_path, history=turn())  # serves, but never polls
+    assert r.wd.serve_requests()
+    conf = tmp_path / "home" / ".config" / "claude-watchdog"
+    conf.mkdir(parents=True)
+    (conf / "bot.env").write_text(f"WATCHDOG_PROJECT_DIR={r.dir}\nWATCHDOG_PANE=%1\n"
+                                  f"WATCHDOG_STATE_DIR={r.cfg.state_dir}\n")
+    code, out = cli(capsys, "--instance", "bot", "--timeout", "0.5", json.dumps(UNSTOP))
+    assert (code, out) == (1, {"ok": False, "why": "no answer within 0.5s; the request did not run"})
+    r.run(10)  # served later: there is nothing left to serve
+    assert r.sent == [] and list((r.cfg.state_dir / wd.SPOOL).iterdir()) == []
+
+
+def test_env_file_reads_like_systemd(tmp_path):
+    f = tmp_path / "x.env"
+    f.write_text('# comment\n; another\n\nA=plain value\nB="quoted \\"x\\" here"\nC=\'single\'\n'
+                 "  D = spaced  \nnot a line\nE=\n")
+    assert wd.read_env_file(f) == {"A": "plain value", "B": 'quoted "x" here', "C": "single",
+                                   "D": "spaced", "E": ""}
+
+
+def test_unstop_prompt_from_env():
+    c = wd.Config.from_env({"WATCHDOG_SESSION_DIR": "/opt/bot", "WATCHDOG_UNSTOP_PROMPT": "{by} restored it"})
+    assert wd.fmt(c.unstop_prompt, by="x") == "x restored it"
+    assert wd.Config.from_env({"WATCHDOG_SESSION_DIR": "/opt/bot"}).unstop_prompt == wd.DEFAULT_UNSTOP

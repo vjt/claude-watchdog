@@ -7,6 +7,9 @@ outside. It reads the session's transcript and its tmux pane, and types `/clear`
 prompt into the pane when the session is stuck on a refusal, has read too much context, or has been
 idle too long. It can also nudge an idle session back into a turn, and revive the session's
 [watchd](https://github.com/vjt/claude-watchd) plugin when it dies inside a session that does not.
+It announces a dialog that opens in the pane (a permission prompt, a question, folder trust), and
+answers it, or types a restore after an Esc, when another program asks through `request`: the
+watchdog stays the one thing that types into the pane.
 
 One Python file, standard library only. One instance per session, configured by environment.
 
@@ -88,8 +91,9 @@ ignored.
 
 **Guards.** Before typing anything it captures the pane and types only if it sees Claude Code's
 input box (a `─` border, then `❯` at column 0), the box is empty, the footer does not say
-`esc to interrupt`, there is no spinner (`✽ Verb… (`) above the box, and no dialog footer
-(`Enter to confirm`, `Esc to cancel`, `↑/↓ to navigate`, a `1. Yes` option). Text and Enter are sent
+`esc to interrupt`, there is no spinner (`✽ Verb… (`) above the box, and no dialog (key hints such
+as `enter to confirm`, `esc to cancel`, `↑/↓ to navigate`, in either case, or a `1. Yes` option).
+Text and Enter are sent
 separately; it checks that the text reached the box before Enter and that the box let go of it
 after. Newlines in a prompt are typed as spaces.
 
@@ -104,8 +108,9 @@ one match is refused rather than guessed.
 **Notifications.** `WATCHDOG_NOTIFY_CMD` runs through `sh -c` with the text on stdin and
 `WATCHDOG_EVENT` and `WATCHDOG_LABEL` in its environment. Events: `forced-clear` (a refusal clear),
 `escalate` (a clear or a reload blocked for `WATCHDOG_ESCALATE_SEC`: no pane, a dialog, no input
-box), `recovered`, `clear-lost`, `clear-abandoned`, `watchd-dead` (see below). Unset, they are only
-logged. Anything that routes on the event belongs in a script of yours:
+box), `recovered`, `clear-lost`, `clear-abandoned`, `watchd-dead` (see below), `dialog` and
+`dialog-gone` (see [Dialogs](#dialogs), with `WATCHDOG_DIALOG` in the environment too). Unset, they
+are only logged. Anything that routes on the event belongs in a script of yours:
 
 ```sh
 WATCHDOG_NOTIFY_CMD="logger -t claude-watchdog"
@@ -139,6 +144,89 @@ reads that number where the script does (`hooks/schedule.ts`) and uses it for it
   Still DEAD after that: one `watchd-dead` notification for the incident, and no more reloads
   until the verdict changes. Any verdict but DEAD ends the incident.
 
+## Dialogs
+
+Claude Code puts a dialog where the input box was: a permission prompt, an `AskUserQuestion`
+question, folder trust, a picker. Nothing can be typed into the session until someone answers it.
+Every poll the watchdog reads the bottom of the pane, and when the pane's last line is a dialog's
+key hints (`esc to cancel`, `enter to confirm`, ...) it reads the dialog above them, up to its top
+border:
+
+```
+────────────────────────────────────────
+ Bash command                                   title
+ touch x                                        the rest are its lines
+ Do you want to proceed?
+ ❯ 1. Yes                                       options; "❯" is the selection
+   2. Yes, and always allow access to
+      /srv/project from this project            a long option wraps under its label
+   3. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+```
+
+- **`dialog`**, once when a dialog shows, whether or not a clear is waiting and before any
+  transcript exists (folder trust comes first). The text on stdin is one line,
+  `<label>: dialog open in pane %3: Bash command: 1. Yes | 2. ... | 3. No`, and
+  `WATCHDOG_DIALOG` holds it as JSON:
+  ```json
+  {"id": "<sha256 of the dialog's text>", "title": "Bash command",
+   "lines": ["touch x", "", "Do you want to proceed?", "  1. Yes", "  2. Yes, and always allow access to",
+             "     /srv/project from this project", "  3. No"],
+   "options": [{"n": 1, "label": "Yes"}, {"n": 2, "label": "Yes, and always allow access to"},
+               {"n": 3, "label": "No"}]}
+  ```
+  `id` hashes the dialog's text from its title down, with the `❯` left out: moving the selection is
+  the same dialog, anything else on it (another question, a toggled checkbox, the same prompt
+  wrapped again on a resized pane) is another. `lines` is everything under the title, dedented,
+  options and their descriptions included, without the `╌` separators. An option's `label` is its
+  first line: what wraps, and an `AskUserQuestion` description under it, is in `lines`, since the
+  screen draws the two the same way.
+- **`dialog-gone`** when it leaves the screen, answered or replaced by another, with
+  `WATCHDOG_DIALOG` = `{"id": "<the same id>"}`. A pane that cannot be found or read for a while
+  says nothing: unknown is not gone. The same dialog showing again later is announced again.
+
+## Requests
+
+A program that is not at the keyboard asks the watchdog to type for it, so the watchdog stays the
+only thing that types into the pane: its pane lookup, its guards, and no race with its own clears.
+
+```sh
+claude-watchdog request --instance mybot '{"kind": "unstop", "by": "alice"}'
+claude-watchdog request --instance mybot '{"kind": "answer", "dialog": "<id>", "choice": 2, "by": "alice"}'
+```
+
+`<name>` is the instance: `~/.config/claude-watchdog/<name>.env`, the file `claude-watchdog@<name>`
+loads, read to find that instance's `WATCHDOG_STATE_DIR`. The request waits there in a spool, the
+running watchdog takes it on its next poll, and `request` prints its answer as one JSON line,
+`{"ok": true, "why": "typed into pane %3"}`, and exits **0** done, **2** refused or busy, **1** an
+error or no answer. `--timeout <sec>` (default 60) is how long it waits.
+
+- **`unstop`** types `WATCHDOG_UNSTOP_PROMPT` with `{by}` filled in (`by` as one line of printable
+  text: an escape would be a key). After an Esc, Claude Code takes nothing from a plugin until a
+  person types into the session; this is that input, sent only when someone asks for it. It goes
+  in under the guards of every typed line, and never waits for them: a draft in the input box, a
+  dialog, a turn running (the transcript's or the pane's), or a `/clear` under way, and the answer
+  is `ok: false` with that reason, exit 2.
+- **`answer`** captures the pane again and checks that the dialog on screen still has id `dialog`;
+  a different one, or none, is `{"ok": false, "why": "stale"}`. Then option `choice`'s key: its
+  digit, which picks and confirms a numbered option, alone; for an unnumbered list (folder trust,
+  where a digit does nothing) the arrows to it, then Enter. Then it checks that the dialog left
+  the screen; still there is `ok: false`, exit 2.
+
+**The spool**, `WATCHDOG_STATE_DIR/requests/`: `request` writes `<id>.json` (under a temporary
+name, then renamed) and holds a `flock` on it until it has its answer or gives up. The watchdog
+renames it `<id>.taken`, serves it if its requester still holds the lock, and writes
+`<id>.result` whole; `request` reads it and removes both. A request whose requester left is
+nobody's: not served, and an answer nobody reads is swept away. A request taken by a watchdog that
+then stopped is answered by the next one with an error: it may have run. One request that types
+per poll; the next waits for the next poll, which sees what the first started.
+
+The watchdog holds a `flock` on `WATCHDOG_STATE_DIR/daemon.lock` while it serves the spool, so a
+`request` with nobody to answer it (the watchdog stopped, or older than requests) fails at once
+instead of waiting. A request still waiting when `--timeout` runs out is withdrawn and never runs;
+one already taken may have run, and the answer says which.
+
 ## Configuration
 
 Environment only. In an env file, double-quote values with spaces and avoid `$` and backticks,
@@ -169,13 +257,14 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 | `WATCHDOG_RESUME_PROMPT_FILE` | | file with the resume prompt, read at each use; wins over the above |
 | `WATCHDOG_NUDGE_PROMPT` | asks to pick up waiting work or say there is none | the nudge |
 | `WATCHDOG_FORCED_CLEAR_MSG` | `{label}: forced /clear ({reason}), ...` | text of the `forced-clear` notification |
+| `WATCHDOG_UNSTOP_PROMPT` | `[voce] {by} ha ripristinato la sessione dopo l'Esc` | typed for an `unstop` request; `{by}` is who asked |
 | `WATCHDOG_REFUSAL_PATTERN` | API refusal wording | regex for refusal text; empty = structural refusals only |
 | `WATCHDOG_NOTIFY_CMD` | | notification command; unset = log only |
 | `WATCHDOG_LABEL` | `claude-watchdog` | name in notifications |
 | `WATCHDOG_GRANT_AS` | | see below |
 | `WATCHDOG_WATCHD_CHECK` | | watchd's `scripts/watchd-check`; set, it revives a dead watchd (needs `WATCHDOG_SESSION_DIR`) |
 | `WATCHDOG_WATCHD_DATA` | `~/.claude/plugins/data/watchd-inline` | watchd's data folder (`CLAUDE_PLUGIN_DATA`); an installed plugin's is named after its marketplace |
-| `WATCHDOG_STATE_DIR` | `$XDG_STATE_HOME/claude-watchdog/<label>` | where watchd evidence is kept (`~/.local/state` without `XDG_STATE_HOME`) |
+| `WATCHDOG_STATE_DIR` | `$XDG_STATE_HOME/claude-watchdog/<label>` | the request spool, `daemon.lock`, and watchd evidence (`~/.local/state` without `XDG_STATE_HOME`) |
 
 **Another user's session.** The watchdog must run as the tmux server's owner. To watch a session
 that runs as another user, give the watchdog's user read access to that user's transcript
@@ -187,7 +276,10 @@ transcript `0600`, which masks the inherited ACL, and the watchdog raises the ma
 
 - A second Claude Code session started in the same directory writes a new transcript too, and the
   watchdog follows it. One session per directory.
-- The pane reading follows what Claude Code renders today; `status` shows what it reads.
+- The pane reading follows what Claude Code renders today; `status` shows what it reads. The
+  dialog formats were measured on Claude Code 2.1.346 (`tests/fixtures/`).
+- A multi-select question toggles its options by digit, but its `Next` has no number: that step
+  needs the keyboard.
 - Claude Code does not write the context window into the transcript: for a `%` limit, set
   `WATCHDOG_CTX_WINDOW` unless the model id ends in `[1m]`.
 

@@ -1,0 +1,40 @@
+
+
+❯ Run this exact shell command with the Bash tool and nothing else: python3 -c 'print(6*7)'
+
+  Ran 1 shell command
+
+● Output: 42.
+
+✻ Baked for 2s · done 3:53 PM
+
+❯ Run this exact shell command with the Bash tool and nothing else: touch ../outside-x && rm -f ../outside-x
+
+  Ran 1 shell command
+
+● Exit 0, no output.
+
+✻ Worked for 2s · done 3:54 PM
+
+❯ Use the Write tool (not Bash) to create the file
+  /tmp/claude-1000/-home-me-code-some-project-xy/0a1b2c3d-0000-4000-8000-000000000000/scratchpad/outside.txt containing the word hi. Nothing else.
+
+● Write(/tmp/claude-1000/-home-me-code-some-project-xy/0a1b2c3d-0000-4000-8000-000000000000/scratchpad/outside.txt)
+  ⎿  Rejected write to /tmp/claude-1000/-home-me-code-some-project-xy/0a1b2c3d-0000-4000-8000-000000000000/scratchpad/outside.txt
+      1 hi
+
+❯ Use the AskUserQuestion tool to ask me one multiple-choice question: which color do I prefer, with options Red, Green, Blue. Nothing else.
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Which color do you prefer?
+  ❯ 1. Red
+       Red
+    2. Green
+       Green
+    3. Blue
+       Blue
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

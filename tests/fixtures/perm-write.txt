@@ -1,0 +1,37 @@
+
+❯ Run this exact shell command with the Bash tool and nothing else: python3 -c 'print(6*7)'
+
+  Ran 1 shell command
+
+● Output: 42.
+
+✻ Baked for 2s · done 3:53 PM
+
+❯ Run this exact shell command with the Bash tool and nothing else: touch ../outside-x && rm -f ../outside-x
+
+  Ran 1 shell command
+
+● Exit 0, no output.
+
+✻ Worked for 2s · done 3:54 PM
+
+❯ Use the Write tool (not Bash) to create the file
+  /tmp/claude-1000/-home-me-code-some-project-xy/0a1b2c3d-0000-4000-8000-000000000000/scratchpad/outside.txt containing the word hi. Nothing else.
+
+● Write(/tmp/claude-1000/-home-me-code-some-project-xy/0a1b2c3d-0000-4000-8000-000000000000/scratchpad/outside.txt)
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Create file
+ ../outside.txt
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 hi
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to create outside.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session; Yes, and always allow access to
+      /tmp/claude-1000/-home-me-code-some-project-xy/0a1b2c3d-0000-4000-8000-000000000000/scratchpad for this session (shift+tab)
+   3. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

@@ -15,15 +15,20 @@ that turn to end. Once it has typed /clear it fires nothing until a new
 transcript appears, or WATCHDOG_CLEAR_LOST_SEC passes. Optionally it nudges a
 session idle for WATCHDOG_NUDGE_SEC. With WATCHDOG_WATCHD_CHECK it also asks
 watchd's scripts/watchd-check whether the session's watchd plugin is alive, and
-when it is DEAD keeps the evidence and types /reload-plugins. Configuration is
-environment only: see README.md.
+when it is DEAD keeps the evidence and types /reload-plugins. It announces a
+dialog open in the pane, and answers it, or types a restore after an Esc, when
+`request` asks. Configuration is environment only: see README.md.
 
     claude_watchdog.py           run
     claude_watchdog.py status    look at the transcript and the pane once, exit
+    claude_watchdog.py request --instance <name> [--timeout <sec>] '<json>'
+                                 hand a request to a running instance, print its answer
 """
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -32,7 +37,7 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # --- transcript ------------------------------------------------------------
@@ -199,9 +204,10 @@ class Session:
 # "· Crafting… (running PreToolUse hook · 2m 5s · ...)". Anchored at column 0, so a
 # reply line (indented, or after "●") that happens to contain "… (" is not one.
 SPINNER = re.compile(r"^[^\s●⎿] \S+… \(")
-DIALOG = re.compile(r"Enter to confirm|Esc to cancel|Enter to select|Enter to save"
-                    r"|↑/↓ to navigate|↑/↓ to select|Tab/Arrow keys to navigate"
-                    r"|^[\s│]*(❯\s*)?1\.\s+Yes")
+# Claude Code 2.1 writes its key hints in lower case ("enter to confirm · esc to cancel").
+FOOTER = (r"Enter to confirm|Esc to cancel|Enter to select|Enter to save"
+          r"|↑/↓ to navigate|Tab/Arrow keys to navigate")
+DIALOG = re.compile(FOOTER + r"|↑/↓ to select|^[\s│]*(❯\s*)?1\.\s+Yes", re.IGNORECASE)
 ABOVE_BOX = 10  # lines above the box where the spinner and its todo list live
 
 
@@ -210,12 +216,137 @@ def _is_rule(line: str) -> bool:
     return len(s) >= 8 and set(s) == {"─"}
 
 
+# A dialog (a permission request, a question, folder trust, a picker) takes the
+# input box's place, at the bottom of the pane:
+#
+#   ──────────────────────────────────          top border, a rule
+#    Bash command                               title
+#    touch x                                    what it is about, between "╌" lines
+#    Do you want to proceed?
+#    ❯ 1. Yes                                   options, "❯" on the selected one
+#      2. Yes, and always allow access to       a long one wraps under its label
+#         /srv/project from this project
+#      3. No
+#                                               key hints, the pane's last line
+#    tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+#
+# A digit picks a numbered option and confirms it. Folder trust numbers none
+# ("❯ No, exit", "  Yes, I trust this folder"): a digit does not pick there,
+# the arrows move the "❯" and Enter confirms.
+DIALOG_FOOTER = re.compile(FOOTER, re.IGNORECASE)
+DIALOG_TOP = {"─", "▔"}
+OPTION = re.compile(r"(\d+)\.\s+(\S.*)")
+CURSOR = "❯"
+
+
+def _box_drawing(line: str) -> bool:
+    s = line.strip()
+    return bool(s) and set(s) <= set("─▔╌")
+
+
+@dataclass
+class Option:
+    n: int
+    label: str  # the option's first line; a wrapped rest, or a description, is in lines
+
+
+@dataclass
+class Dialog:
+    id: str               # hash of the dialog's text, the cursor left out
+    title: str
+    lines: list[str]      # the text under the title, options included, dedented
+    options: list[Option] = field(default_factory=list)
+    numbered: bool = False
+    cursor: int | None = None  # the n of the option under "❯"
+
+    @classmethod
+    def parse(cls, text: str) -> Dialog | None:
+        """The dialog at the bottom of a pane, or None when its last line is no
+        dialog's key hints."""
+        lines = [line.rstrip() for line in text.split("\n")]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if not lines or not DIALOG_FOOTER.search(lines[-1]):
+            return None
+        foot = len(lines) - 1
+        top = next((i for i in range(foot - 1, -1, -1)
+                    if len(lines[i].strip()) >= 8 and len(set(lines[i].strip())) == 1
+                    and lines[i].strip()[0] in DIALOG_TOP), -1)
+        body = lines[top + 1:foot]
+        while body and not body[0].strip():
+            body.pop(0)
+        while body and not body[-1].strip():
+            body.pop()
+        if not body:
+            return None
+        # Moving the cursor is the same dialog: "❯" becomes a space, columns stay.
+        plain = [line.replace(CURSOR, " ") for line in body]
+        ident = hashlib.sha256("\n".join(plain).encode("utf-8")).hexdigest()
+        options, numbered, cursor = cls._options(body)
+        rest = [line for line in plain[1:] if not _box_drawing(line)]
+        while rest and not rest[0].strip():
+            rest.pop(0)
+        indent = min((len(line) - len(line.lstrip()) for line in rest if line.strip()), default=0)
+        return cls(id=ident, title=plain[0].strip(), lines=[line[indent:] for line in rest],
+                   options=options, numbered=numbered, cursor=cursor)
+
+    @staticmethod
+    def _options(body: list[str]) -> tuple[list[Option], bool, int | None]:
+        """The options: the lines that start where the cursor's text starts, in
+        the run around the cursor's line of such lines and of lines indented
+        deeper (a wrapped label, a description). Numbered when the cursor's is."""
+        at = next((i for i, line in enumerate(body) if line.lstrip().startswith(CURSOR)), None)
+        if at is None:
+            return [], False, None
+        col = body[at].index(CURSOR) + 2  # "❯ " then the option's text
+
+        def item(line: str) -> str | None:
+            if len(line) <= col or line[col] == " " or line[:col].replace(CURSOR, " ").strip():
+                return None
+            return line[col:].strip()
+
+        def part(line: str) -> bool:
+            return item(line) is not None or (len(line) > col and not line[:col + 1].strip())
+
+        start, end = at, at
+        while start > 0 and part(body[start - 1]):
+            start -= 1
+        while end + 1 < len(body) and part(body[end + 1]):
+            end += 1
+        numbered = bool(OPTION.match(item(body[at]) or ""))
+        options, cursor = [], None
+        for i in range(start, end + 1):
+            text = item(body[i])
+            if text is None:
+                continue
+            if numbered:
+                m = OPTION.match(text)
+                if not m:
+                    continue
+                opt = Option(int(m.group(1)), m.group(2).strip())
+            else:
+                opt = Option(len(options) + 1, text)
+            options.append(opt)
+            if i == at:
+                cursor = opt.n
+        return options, numbered, cursor
+
+    def as_dict(self) -> dict:
+        return {"id": self.id, "title": self.title, "lines": self.lines,
+                "options": [{"n": o.n, "label": o.label} for o in self.options]}
+
+    def summary(self) -> str:
+        opts = " | ".join(f"{o.n}. {o.label}" for o in self.options)
+        return f"{self.title.rstrip(':')}: {opts}" if opts else self.title
+
+
 @dataclass
 class PaneView:
     box: bool = False
     typed: str = ""
     busy: bool = False
     dialog: bool = False
+    form: Dialog | None = None  # the dialog, when one can be read off the screen
 
     @classmethod
     def parse(cls, text: str) -> PaneView:
@@ -225,7 +356,9 @@ class PaneView:
         bottom = None if top is None else next(
             (j for j in range(top + 2, len(lines)) if _is_rule(lines[j])), None)
         if top is None or bottom is None:
-            return cls(dialog=any(DIALOG.search(line) for line in lines[-15:]))
+            form = Dialog.parse(text)
+            return cls(dialog=form is not None or any(DIALOG.search(line) for line in lines[-15:]),
+                       form=form)
         body = lines[top + 1:bottom]
         typed = " ".join([body[0][1:]] + body[1:]).replace("\xa0", " ")
         above, below = lines[max(0, top - ABOVE_BOX):top], lines[bottom + 1:]
@@ -371,6 +504,9 @@ DEFAULT_NUDGE = (
 DEFAULT_FORCED = (
     "{label}: forced /clear ({reason}), the session was stuck on a refusal. "
     "If it lost track of something, please say it again.")
+# Typed for an unstop request: a person's input, so a Stop no longer stands, and
+# the session reads who restored it. The wording voce's restore button asks for.
+DEFAULT_UNSTOP = "[voce] {by} ha ripristinato la sessione dopo l'Esc"
 
 
 class ConfigError(Exception):
@@ -424,6 +560,7 @@ class Config:
     resume_prompt_file: Path | None = None
     nudge_prompt: str = DEFAULT_NUDGE
     forced_clear_msg: str = DEFAULT_FORCED
+    unstop_prompt: str = DEFAULT_UNSTOP
     refusal_re: re.Pattern | None = re.compile(REFUSAL_TEXT, re.IGNORECASE)
     grant_as: str | None = None
     watchd_check: Path | None = None
@@ -507,6 +644,7 @@ class Config:
             resume_prompt_file=Path(resume_file).expanduser() if resume_file else None,
             nudge_prompt=get("WATCHDOG_NUDGE_PROMPT") or DEFAULT_NUDGE,
             forced_clear_msg=get("WATCHDOG_FORCED_CLEAR_MSG") or DEFAULT_FORCED,
+            unstop_prompt=get("WATCHDOG_UNSTOP_PROMPT") or DEFAULT_UNSTOP,
             refusal_re=refusal_re,
             grant_as=get("WATCHDOG_GRANT_AS"),
             watchd_check=Path(watchd_check).expanduser() if watchd_check else None,
@@ -664,12 +802,13 @@ def _newest(paths) -> Path | None:
     return max(paths, key=mtime, default=None)
 
 
-def run_notify(cmd: str | None, label: str, event: str, text: str, log) -> None:
+def run_notify(cmd: str | None, label: str, event: str, text: str, log, extra: dict | None = None) -> None:
     """WATCHDOG_NOTIFY_CMD through the shell, the text on stdin and the kind of
-    event in $WATCHDOG_EVENT. Best effort: a failure is logged, never raised."""
+    event in $WATCHDOG_EVENT, plus `extra` in the environment. Best effort: a
+    failure is logged, never raised."""
     if not cmd:
         return
-    env = dict(os.environ, WATCHDOG_EVENT=event, WATCHDOG_LABEL=label)
+    env = dict(os.environ, **(extra or {}), WATCHDOG_EVENT=event, WATCHDOG_LABEL=label)
     try:
         r = subprocess.run(cmd, shell=True, input=text + "\n", text=True, env=env,
                            capture_output=True, timeout=60)
@@ -678,6 +817,62 @@ def run_notify(cmd: str | None, label: str, event: str, text: str, log) -> None:
         return
     if r.returncode:
         log(f"notify command exited {r.returncode}: {r.stderr.strip()[:200]}")
+
+
+# --- the request spool ---------------------------------------------------------
+#
+# In WATCHDOG_STATE_DIR/requests/, one request per file:
+#   <id>.json    written by the requester (a temporary name, then renamed), who
+#                holds a flock on it until it has the answer or gives up
+#   <id>.taken   the same file once the watchdog took it
+#   <id>.result  the answer, {"ok", "why", "exit"}, written whole
+# The watchdog holds a flock on WATCHDOG_STATE_DIR/daemon.lock while it serves
+# the spool: a requester that can take that lock knows nobody will answer. A
+# request whose requester no longer holds its lock is nobody's: not served, and
+# its answer cleared away.
+
+SPOOL, DAEMON_LOCK = "requests", "daemon.lock"
+REQ, TAKEN, RESULT = ".json", ".taken", ".result"
+REQUEST_KINDS = ("unstop", "answer")
+REQUEST_TIMEOUT = 60.0  # seconds a requester waits for the answer by default
+REQUEST_POLL = 0.2      # how often it looks for the answer
+
+
+def _answer(ok: bool, why: str, code: int) -> dict:
+    """An answer: `exit` is the requester's exit status, 0 done, 2 refused or
+    busy, 1 an error."""
+    return {"ok": ok, "why": why, "exit": code}
+
+
+def _locked(path: Path) -> bool:
+    """Whether some process holds a flock on path."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # and with it the lock, if this took it
+    return False
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.rename(tmp, path)
+
+
+def _printable(value) -> str:
+    """A name to type into a pane: one line, no control characters (an escape
+    would be a key)."""
+    if not isinstance(value, str):
+        return ""
+    return "".join(ch for ch in " ".join(value.split()) if ch.isprintable())
 
 
 class Watchdog:
@@ -691,8 +886,12 @@ class Watchdog:
         self.w_word: str | None = ""    # its last verdict (None: no board), to log changes only
         self.w_tries = 0                # reloads typed in this incident
         self.w_evidence: Path | None = None
-        self._notify = notify or (lambda event, text: run_notify(
-            cfg.notify_cmd, cfg.label, event, text, self.log))
+        self.dialog: Dialog | None = None   # the dialog on screen, as last announced
+        self.spool: Path | None = None      # where requests come in, once served
+        self._lock = None                   # held while this process serves them
+        self._serve_wanted = False
+        self._notify = notify or (lambda event, text, extra=None: run_notify(
+            cfg.notify_cmd, cfg.label, event, text, self.log, extra))
         self._out = out or (lambda line: print(line, flush=True))
         self.seen: set[Path] | None = None
         self.session: Session | None = None
@@ -733,9 +932,9 @@ class Watchdog:
             if msg:
                 self.log(msg)
 
-    def notify(self, event: str, text: str) -> None:
+    def notify(self, event: str, text: str, extra: dict | None = None) -> None:
         self.log(f"notify [{event}] {text}")
-        self._notify(event, text)
+        self._notify(event, text, extra)
 
     # main loop
 
@@ -748,6 +947,7 @@ class Watchdog:
         if self.watchd:
             self.log(f"watchd: board {self.watchd.slug} in {self.watchd.data}, checked every "
                      f"{self.watchd.lease_sec():g}s by {self.watchd.script}")
+        self.serve_requests()
         while True:
             try:
                 self.tick()
@@ -769,8 +969,13 @@ class Watchdog:
         if self.manual and self.phase != ARMED:
             self.manual = False
             self.log(f"SIGUSR1 ignored: a /clear is already under way ({self.phase})")
+        state = self.session.current(now) if self.session is not None else None
+        self._watch_dialog()
+        if self._serve_wanted and self.spool is None:
+            self.serve_requests()
+        if self.spool is not None and self._serve(state):
+            return  # keys went in: the next tick reads what they started
         if self.session is not None:
-            state = self.session.current(now)
             getattr(self, "_" + self.phase)(now, state)
             if self.watchd is not None:
                 self._watchd(now, state)
@@ -1039,6 +1244,194 @@ class Watchdog:
             self.log(f"watchd evidence: writing {d}: {e}")
         return d
 
+    # dialogs: announced once when one shows, and when it goes. A pane that
+    # cannot be found or read says nothing either way.
+
+    def _watch_dialog(self) -> None:
+        pane, _ = find_pane(self.cfg, self.tmux)
+        raw = self.tmux.capture(pane) if pane else None
+        if raw is None:
+            return
+        form = PaneView.parse(raw).form
+        old = self.dialog
+        if (form.id if form else None) == (old.id if old else None):
+            return
+        self.dialog = form
+        label = self.cfg.label
+        if old:
+            self.notify("dialog-gone", f"{label}: dialog closed: {old.title}",
+                        {"WATCHDOG_DIALOG": json.dumps({"id": old.id})})
+        if form:
+            self.notify("dialog", f"{label}: dialog open in pane {pane}: {form.summary()}",
+                        {"WATCHDOG_DIALOG": json.dumps(form.as_dict(), ensure_ascii=False)})
+
+    # requests: `claude_watchdog.py request` drops one into the spool and holds
+    # a lock on it while it waits; served on the poll, one that typed per tick.
+
+    def serve_requests(self) -> bool:
+        """Open the spool and hold the lock that tells requesters this process
+        serves it. Until it can, tried again every tick: the lock may be held
+        by a requester looking whether anybody serves, or by a watchdog that
+        is on its way out."""
+        self._serve_wanted = True
+        if self.cfg.state_dir is None:
+            return False
+        spool = self.cfg.state_dir / SPOOL
+        try:
+            spool.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(self.cfg.state_dir / DAEMON_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as e:
+            self.note("serve", f"requests: cannot open {spool}: {e}")
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            self.note("serve", f"requests: {DAEMON_LOCK} in {self.cfg.state_dir} is held "
+                      "(another claude-watchdog?); trying again every tick")
+            return False
+        self._lock, self.spool = fd, spool
+        self.note("serve", f"requests: served from {spool}")
+        return True
+
+    def _serve(self, state: str | None) -> bool:
+        """Answer what waits in the spool. True when keys went into the pane:
+        the rest waits for the next tick, which reads what they started."""
+        self._sweep()
+        try:
+            waiting = sorted(self.spool.glob("*" + REQ), key=lambda p: p.name)
+        except OSError:
+            return False
+        for path in waiting:
+            taken = path.with_suffix(TAKEN)
+            try:
+                os.rename(path, taken)
+            except OSError:  # withdrawn meanwhile
+                continue
+            if not _locked(taken):  # its requester gave up: nobody to answer
+                taken.unlink(missing_ok=True)
+                continue
+            try:
+                req = json.loads(taken.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                req = e
+            result, typed = self._request(req, state)
+            self.log(f"request {path.stem}: {'done' if result['ok'] else 'not done'}: {result['why']}")
+            try:
+                _write_atomic(path.with_suffix(RESULT), json.dumps(result, ensure_ascii=False))
+            except OSError as e:
+                self.log(f"request {path.stem}: cannot write the answer: {e}")
+            if typed:
+                return True
+        return False
+
+    def _sweep(self) -> None:
+        """Requests taken whose requester left: their answers go. One taken and
+        never answered was cut short when the previous process stopped."""
+        try:
+            taken = list(self.spool.glob("*" + TAKEN))
+        except OSError:
+            return
+        for path in taken:
+            result = path.with_suffix(RESULT)
+            if not _locked(path):
+                result.unlink(missing_ok=True)
+                path.unlink(missing_ok=True)
+            elif not result.exists():
+                why = "the watchdog stopped while handling it: it may have run"
+                try:
+                    _write_atomic(result, json.dumps(_answer(False, why, 1)))
+                except OSError:
+                    pass
+
+    def _request(self, req, state: str | None) -> tuple[dict, bool]:
+        """(answer, whether keys went into the pane) for one request."""
+        if not isinstance(req, dict):
+            return _answer(False, f"not a JSON object: {req}", 1), False
+        kind, by = req.get("kind"), _printable(req.get("by"))
+        if kind == "unstop":
+            if not by:
+                return _answer(False, 'unstop needs "by", who restores the session', 1), False
+            return self._unstop(by, state)
+        if kind == "answer":
+            dialog, choice = req.get("dialog"), req.get("choice")
+            if not isinstance(dialog, str) or not dialog:
+                return _answer(False, 'answer needs "dialog", the id of the dialog', 1), False
+            if isinstance(choice, bool) or not isinstance(choice, int):
+                return _answer(False, 'answer needs "choice", an option\'s number', 1), False
+            return self._answer_dialog(dialog, choice, by or "someone")
+        return _answer(False, f"unknown kind {kind!r}: unstop or answer", 1), False
+
+    def _look(self) -> tuple[str | None, PaneView | None, str]:
+        """(pane, what it shows, "") or (pane or None, None, why not)."""
+        pane, why = find_pane(self.cfg, self.tmux)
+        if pane is None:
+            return None, None, why
+        raw = self.tmux.capture(pane)
+        if raw is None:
+            return pane, None, f"cannot read pane {pane}"
+        return pane, PaneView.parse(raw), ""
+
+    def _unstop(self, by: str, state: str | None) -> tuple[dict, bool]:
+        """Type the restore under the guards every typed line has; busy is an
+        answer, never a wait."""
+        if self.phase != ARMED:
+            return _answer(False, f"a /clear is under way ({self.phase})", 2), False
+        if state not in (None, IDLE):
+            return _answer(False, "a turn is running", 2), False
+        pane, view, why = self._look()
+        if view is None:
+            return _answer(False, why, 1), False
+        block = view.blocker()
+        if block:
+            return _answer(False, block, 2), False
+        why = self._send(pane, fmt(self.cfg.unstop_prompt, by=by, label=self.cfg.label), f"unstop by {by}")
+        if why:
+            return _answer(False, why, 2), True
+        return _answer(True, f"typed into pane {pane}", 0), True
+
+    def _answer_dialog(self, dialog: str, choice: int, by: str) -> tuple[dict, bool]:
+        """The option's key into the dialog that is on screen now, if it is
+        still the one asked about; then see it go."""
+        pane, view, why = self._look()
+        if view is None:
+            return _answer(False, why, 1), False
+        form = view.form
+        if form is None or form.id != dialog:
+            return _answer(False, "stale", 2), False
+        option = next((o for o in form.options if o.n == choice), None)
+        if option is None:
+            return _answer(False, f"no option {choice} in this dialog", 1), False
+        self.log(f"answer by {by}: option {choice} ({option.label}) in pane {pane}")
+
+        def same(v: PaneView) -> bool:
+            return v.form is not None and v.form.id == dialog
+        if form.numbered:
+            if not 0 <= choice <= 9:
+                return _answer(False, f"option {choice} has no key of its own", 1), False
+            if not self.tmux.type(pane, str(choice)):
+                return _answer(False, f"tmux send-keys failed on {pane}", 1), False
+        else:  # unnumbered: the arrows to it, then Enter
+            moves = choice - (form.cursor or 1)
+            for _ in range(abs(moves)):
+                self.tmux.key(pane, "Down" if moves > 0 else "Up")
+            if not self._seen(pane, lambda v: same(v) and v.form.cursor == choice):
+                return _answer(False, f"the selection did not reach option {choice}", 2), bool(moves)
+            self.tmux.key(pane, "Enter")
+        if not self._seen(pane, lambda v: not same(v)):
+            return _answer(False, "the dialog is still on screen after the key", 2), True
+        return _answer(True, f"option {choice} ({option.label}) chosen in pane {pane}", 0), True
+
+    def _seen(self, pane: str, done) -> bool:
+        """Whether a capture shows done(view) within VERIFY_TRIES looks. A
+        capture that fails shows nothing."""
+        for _ in range(VERIFY_TRIES):
+            self.clock.sleep(VERIFY_GAP)
+            raw = self.tmux.capture(pane)
+            if raw is not None and done(PaneView.parse(raw)):
+                return True
+        return False
+
     # typing
 
     def _type(self, text: str, what: str, escalate: bool = True) -> bool:
@@ -1058,7 +1451,7 @@ class Watchdog:
             self.alerted = False
             self.notify("recovered", f"{self.cfg.label}: pane {pane} usable again")
         self.blocked_since = None
-        return self._send(pane, text, what)
+        return self._send(pane, text, what) is None
 
     def _blocked(self, what: str, why: str, escalate: bool) -> bool:
         now = self.clock.time()
@@ -1072,34 +1465,36 @@ class Watchdog:
                             f"{int(now - self.blocked_since)}s: {why}")
         return False
 
-    def _send(self, pane: str, text: str, what: str) -> bool:
+    def _send(self, pane: str, text: str, what: str) -> str | None:
         """Type, see it in the input box, then Enter, then see the box let go.
         Text and Enter never go in one send-keys: that leaves the line
-        unsubmitted. A newline would submit early, so newlines become spaces."""
+        unsubmitted. A newline would submit early, so newlines become spaces.
+        None once it went in, else why not (logged too)."""
+        def fail(why: str) -> str:
+            self.log(f"{what}: {why}")
+            return why
+
         text = " ".join(text.split())
         needle = _squash(text)[:40]
         for _ in range(SEND_TRIES):
             if not self.tmux.type(pane, text):
-                self.log(f"{what}: tmux send-keys failed on {pane}")
-                return False
+                return fail(f"tmux send-keys failed on {pane}")
             view = self._settle(pane, lambda v: needle in _squash(v.typed))
             if needle in _squash(view.typed):
                 break
             if view.typed:
-                self.log(f"{what}: the input box holds something else, not submitting")
-                return False
+                return fail("the input box holds something else, not submitting")
             self.log(f"{what}: the keys never showed in the input box, typing again")
         else:
-            return False
+            return f"the keys never showed in the input box of {pane}"
         for _ in range(SEND_TRIES):
             self.tmux.key(pane, "Enter")
             view = self._settle(pane, lambda v: needle not in _squash(v.typed))
             if needle not in _squash(view.typed):
                 self.log(f"{what}: typed into {pane}")
-                return True
-        self.log(f"{what}: still in the input box after Enter, taking it back out")
+                return None
         self.tmux.key(pane, "C-u")  # or the next look reads it as someone typing
-        return False
+        return fail("still in the input box after Enter, taken back out")
 
     def _settle(self, pane: str, done) -> PaneView:
         view = PaneView()
@@ -1145,10 +1540,120 @@ def status(cfg: Config, tmux, now: float, watchd: Watchd | None = None) -> list[
     return lines
 
 
+INSTANCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]*")
+
+
+def config_dir() -> Path:
+    """Where the systemd unit claude-watchdog@<name> reads <name>.env from."""
+    return Path.home() / ".config" / "claude-watchdog"
+
+
+def read_env_file(path: Path) -> dict:
+    """KEY=value lines as systemd's EnvironmentFile reads them: # and ;
+    comments, a value in double or single quotes taken whole."""
+    env = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            quote, value = value[0], value[1:-1]
+            if quote == '"':
+                value = re.sub(r"\\(.)", r"\1", value)
+        env[key.strip()] = value
+    return env
+
+
+def request(argv: list[str], environ=os.environ) -> int:
+    """`request --instance <name> [--timeout <sec>] '<json>'`: hand the request
+    to that instance's running watchdog, print its answer as one JSON line
+    {"ok", "why"}. Exit 0 done, 2 refused or busy, 1 an error or no answer."""
+    def reply(ok: bool, why: str, code: int) -> int:
+        print(json.dumps({"ok": ok, "why": why}, ensure_ascii=False), flush=True)
+        return code
+
+    name, timeout, body, args = None, REQUEST_TIMEOUT, None, list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg in ("--instance", "--timeout") and args:
+            value = args.pop(0)
+            if arg == "--instance":
+                name = value
+            else:
+                try:
+                    timeout = float(value)
+                except ValueError:
+                    return reply(False, f"--timeout {value!r} is not a number of seconds", 1)
+        elif body is None and not arg.startswith("--"):
+            body = arg
+        else:
+            return reply(False, "usage: request --instance <name> [--timeout <sec>] '<json>'", 1)
+    if not name or body is None:
+        return reply(False, "usage: request --instance <name> [--timeout <sec>] '<json>'", 1)
+    if not INSTANCE.fullmatch(name):
+        return reply(False, f"{name!r} is not an instance name", 1)
+    try:
+        req = json.loads(body)
+    except ValueError as e:
+        return reply(False, f"the request is not JSON: {e}", 1)
+    if not isinstance(req, dict) or req.get("kind") not in REQUEST_KINDS:
+        return reply(False, f"a request is an object whose kind is one of {', '.join(REQUEST_KINDS)}", 1)
+    env_file = config_dir() / f"{name}.env"
+    try:
+        cfg = Config.from_env({**environ, **read_env_file(env_file)})
+    except OSError as e:
+        return reply(False, f"no instance {name}: {env_file}: {e.strerror or e}", 1)
+    except ConfigError as e:
+        return reply(False, f"{env_file}: {e}", 1)
+    spool, lock = cfg.state_dir / SPOOL, cfg.state_dir / DAEMON_LOCK
+    if not _locked(lock):
+        return reply(False, f"no claude-watchdog serves requests for {name} ({lock} is not held)", 1)
+    rid = f"{time.time_ns()}-{os.getpid()}"
+    path, tmp = spool / (rid + REQ), spool / f".{rid}.tmp"
+    taken, result = path.with_suffix(TAKEN), path.with_suffix(RESULT)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as e:
+        return reply(False, f"cannot write into {spool}: {e.strerror or e}", 1)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:  # the lock lives as long as this
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(req, ensure_ascii=False))
+        f.flush()
+        os.rename(tmp, path)
+        give_up = time.monotonic() + timeout
+        while True:
+            try:
+                ans = json.loads(result.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                ans = None
+            except (OSError, ValueError) as e:
+                ans = _answer(False, f"unreadable answer {result}: {e}", 1)
+            if ans is not None:
+                result.unlink(missing_ok=True)
+                taken.unlink(missing_ok=True)
+                return reply(bool(ans.get("ok")), str(ans.get("why", "")), int(ans.get("exit", 1)))
+            gone = not _locked(lock)
+            if gone or time.monotonic() >= give_up:
+                why = "the watchdog stopped" if gone else f"no answer within {timeout:g}s"
+                try:
+                    path.unlink()
+                except FileNotFoundError:  # taken: whatever it does, nobody waits for it now
+                    return reply(False, f"{why}; it took the request, which may have run", 1)
+                return reply(False, f"{why}; the request did not run", 1)
+            time.sleep(REQUEST_POLL)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["request"]:
+        return request(argv[1:])
     if argv not in ([], ["run"], ["status"]):
-        print("usage: claude_watchdog.py [run | status]", file=sys.stderr)
+        print("usage: claude_watchdog.py [run | status | request --instance <name> '<json>']",
+              file=sys.stderr)
         return 64
     try:
         cfg = Config.from_env(os.environ)
