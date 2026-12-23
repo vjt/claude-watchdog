@@ -87,7 +87,9 @@ a `/clear` typed then waits in Claude Code's queue until the turn ends.
 **Latch.** After typing `/clear` nothing fires until a new transcript appears, whatever the old one
 still says. If none appears in `WATCHDOG_CLEAR_LOST_SEC`, the clear counts as lost and the triggers
 re-arm. After a clear, automatic triggers wait `WATCHDOG_COOLDOWN_SEC`. SIGUSR1 during a clear is
-ignored.
+ignored. A refusal clears once: if the session is refused again before any turn of it ended, another
+`/clear` would end the same way, so the watchdog sends `stuck` and types nothing until a turn ends
+well or SIGUSR1 comes.
 
 **Guards.** Before typing anything it captures the pane and types only if it sees Claude Code's
 input box (a `─` border, then `❯` at column 0), the box is empty, the footer does not say
@@ -107,8 +109,9 @@ one match is refused rather than guessed.
 
 **Notifications.** `WATCHDOG_NOTIFY_CMD` runs through `sh -c` with the text on stdin and
 `WATCHDOG_EVENT` and `WATCHDOG_LABEL` in its environment. Events: `forced-clear` (a refusal clear),
-`escalate` (a clear or a reload blocked for `WATCHDOG_ESCALATE_SEC`: no pane, a dialog, no input
-box), `recovered`, `clear-lost`, `clear-abandoned`, `watchd-dead` (see below), `dialog` and
+`stuck` (a refusal came back before a turn ended since the last clear: the watchdog does not clear
+again, somebody has to look), `escalate` (a clear or a reload blocked for `WATCHDOG_ESCALATE_SEC`: no
+pane, a dialog, no input box), `recovered`, `clear-lost`, `clear-abandoned`, `watchd-dead` (see below), `dialog` and
 `dialog-gone` (see [Dialogs](#dialogs), with `WATCHDOG_DIALOG` in the environment too). Unset, they
 are only logged. Anything that routes on the event belongs in a script of yours:
 

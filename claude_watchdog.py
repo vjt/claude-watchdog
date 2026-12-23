@@ -75,7 +75,8 @@ def _text(content) -> str:
 
 class Session:
     """What one transcript says: where the turn is, how much context the last
-    reply read, which model answered, how many turns have ended."""
+    reply read, which model answered, how many turns have ended, how many of
+    them well, and the refusal the last one met."""
 
     def __init__(self, path: Path, now: float):
         self.path = path
@@ -88,6 +89,8 @@ class Session:
         self.ctx = 0
         self.model = ""
         self.turns = 0
+        self.good = 0  # turns whose reply came to its own end, and no refusal in them
+        self.refused: tuple[str, str] | None = None  # ("refusal" | "aup", reason)
         self.last_activity = now
 
     def read(self) -> list[dict]:
@@ -110,21 +113,23 @@ class Session:
                 out.append(rec)
         return out
 
-    def feed(self, rec: dict, now: float, refusal_re) -> tuple[str, str] | None:
-        """Apply one record. Returns ("refusal" | "aup", reason) for a refusal."""
+    def feed(self, rec: dict, now: float, refusal_re) -> None:
+        """Apply one record."""
         kind = rec.get("type")
         if kind not in TURN_RECORDS or rec.get("isSidechain"):
-            return None
+            return
         self.last_activity = now
         msg = rec.get("message")
         msg = msg if isinstance(msg, dict) else {}
         if kind == "assistant":
-            return self._assistant(rec, msg, refusal_re)
-        if kind == "user":
+            self._assistant(rec, msg, refusal_re)
+        elif kind == "user":
             # A prompt, a tool_result, a skill body, a hook's feedback: the
             # model is about to run. The gap between a tool_result and the
             # next assistant record is a turn in flight too.
             self.pending_input = False
+            if self.state == IDLE:  # a new turn: its own end says whether the refusal stands
+                self.refused = None
             if "[Request interrupted by user" in _text(msg.get("content")):
                 self._end()
             else:
@@ -132,9 +137,8 @@ class Session:
         elif kind == "system":
             sub = str(rec.get("subtype") or "")
             if "refusal" in sub.lower():
-                self._end()
-                return ("refusal", f"system/{sub}")
-            if sub == "turn_duration":
+                self._end(("refusal", f"system/{sub}"))
+            elif sub == "turn_duration":
                 self._end()
             elif sub == "local_command":  # /model, /clear, ...: no model turn
                 self.pending_input = False
@@ -143,9 +147,8 @@ class Session:
                 self.state = ENDING
         elif rec.get("operation") == "dequeue":
             self.pending_input = True
-        return None
 
-    def _assistant(self, rec: dict, msg: dict, refusal_re) -> tuple[str, str] | None:
+    def _assistant(self, rec: dict, msg: dict, refusal_re) -> None:
         synthetic = msg.get("model") == "<synthetic>" or bool(rec.get("isApiErrorMessage"))
         if not synthetic:
             self.model = str(rec.get("requestedModel") or msg.get("model") or self.model)
@@ -155,18 +158,19 @@ class Session:
                 self.ctx = ctx
         stop = msg.get("stop_reason")
         if stop == "refusal":
-            self._end()
-            return ("refusal", "stop_reason=refusal")
-        if synthetic:  # an API error stands in for the reply: the turn is over
-            self._end()
+            self._end(("refusal", "stop_reason=refusal"))
+        elif synthetic:  # an API error stands in for the reply: the turn is over
             m = refusal_re.search(_text(msg.get("content"))) if refusal_re else None
-            return ("aup", f"refusal text {m.group(0)!r}") if m else None
-        self.state = BUSY if stop in CONTINUES else ENDING
-        return None
+            self._end(("aup", f"refusal text {m.group(0)!r}") if m else None)
+        else:
+            self.state = BUSY if stop in CONTINUES else ENDING
 
-    def _end(self) -> None:
+    def _end(self, refused: tuple[str, str] | None = None) -> None:
+        self.refused = self.refused or refused
         if self.state != IDLE:
             self.turns += 1
+        if self.state == ENDING and not self.refused:
+            self.good += 1
         self.state = IDLE
 
     def current(self, now: float) -> str:
@@ -891,7 +895,11 @@ class Watchdog:
         self.phase_since = clock.time()
         self.reason = ""
         self.forced_clear = False       # the pending clear is a refusal's
-        self.refusal: tuple[str, str] | None = None
+        # What was done to save the session since a turn last ended well, and
+        # whether the operator was told that it did not help. Done once: what
+        # did not help is not done again, a person is called.
+        self.tried: dict[str, bool] = {}
+        self.good = 0                   # the session's, when last looked at
         self.manual = False
         self.last_clear = float("-inf")
         self.last_nudge = float("-inf")
@@ -962,6 +970,9 @@ class Watchdog:
             self.manual = False
             self.log(f"SIGUSR1 ignored: a /clear is already under way ({self.phase})")
         state = self.session.current(now) if self.session is not None else None
+        if self.session is not None and self.session.good != self.good:
+            self.good = self.session.good
+            self.tried.clear()
         self._watch_dialog()
         if self._serve_wanted and self.spool is None:
             self.serve_requests()
@@ -997,10 +1008,9 @@ class Watchdog:
         if self.session is None:
             return
         for rec in self.session.read():
-            event = self.session.feed(rec, now, self.cfg.refusal_re)
-            if event and self.phase == ARMED and not self.refusal:
-                self.refusal = event
-                self.log(f"refusal: {event[1]}")
+            self.session.feed(rec, now, self.cfg.refusal_re)
+        refused = self.session.refused
+        self.note("refusal", refused and f"refusal: {refused[1]}")
 
     def _attach(self, path: Path, now: float, history: bool) -> None:
         if self.cfg.grant_as:
@@ -1010,16 +1020,15 @@ class Watchdog:
             subprocess.run(["sudo", "-n", "-u", self.cfg.grant_as, "setfacl", "-m", "m::r", str(path)],
                            check=False, capture_output=True)
         s = Session(path, now)
-        if history:  # where the session stands, without acting on its past
+        if history:  # where the session stands
             for rec in s.read():
-                s.feed(rec, now, None)
+                s.feed(rec, now, self.cfg.refusal_re)
             self.log(f"transcript {path.name}: {s.current(now)}, context {s.ctx}, {s.turns} turns")
         else:
             self.log(f"new transcript {path.name}")
-        self.session = s
+        self.session, self.good = s, s.good
 
     def _fresh(self, now: float) -> None:
-        self.refusal = None
         if self.phase == CLEARED:
             self.log("/clear landed")
             self._enter(RESUMING if self.cfg.resume_text() else ARMED, now)
@@ -1043,8 +1052,12 @@ class Watchdog:
             reason, warn, forced = "SIGUSR1", True, False
         elif now - self.last_clear < c.cooldown_sec:
             return
-        elif self.refusal:
-            kind, reason = self.refusal
+        elif s.refused and "clear" in self.tried:
+            self._stuck("clear", f"refused again ({s.refused[1]}) before a turn ended since the last /clear: "
+                        "not clearing again")
+            return
+        elif s.refused:
+            kind, reason = s.refused
             # A structural refusal latches the session: it cannot act on a
             # warning, so none is sent. Refusal wording may be a single reply.
             warn, forced = kind == "aup", True
@@ -1066,6 +1079,12 @@ class Watchdog:
         if self._type(fmt(c.warn_prompt, label=c.label, reason=reason), f"warning ({reason})"):
             self.manual = False
             self._enter(WARNED, now)
+
+    def _stuck(self, what: str, why: str) -> None:
+        """What was tried did not help: call a person, once."""
+        if not self.tried[what]:
+            self.tried[what] = True
+            self.notify("stuck", f"{self.cfg.label}: {why}, somebody has to look")
 
     def _nudge(self, now: float) -> None:
         c, s = self.cfg, self.session
@@ -1103,6 +1122,7 @@ class Watchdog:
         self.last_clear = now
         self._enter(CLEARED, now)
         if self.forced_clear:  # people see the session lose its thread: say why
+            self.tried["clear"] = False
             self.notify("forced-clear", fmt(c.forced_clear_msg, label=c.label, reason=self.reason))
 
     def _cleared(self, now: float, state: str) -> None:

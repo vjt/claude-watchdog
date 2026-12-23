@@ -86,9 +86,9 @@ def turn(ctx=None, text="ok"):
 
 def feed(lines: str, refusal=wd.re.compile(wd.REFUSAL_TEXT, re.I), now=0.0):
     s = wd.Session(Path("/nonexistent"), now)
-    events = [e for line in lines.splitlines()
-              if (e := s.feed(json.loads(line), now, refusal))]
-    return s, events
+    for line in lines.splitlines():
+        s.feed(json.loads(line), now, refusal)
+    return s, s.refused
 
 
 # --- the transcript says where the turn is -----------------------------------
@@ -159,17 +159,30 @@ def test_a_line_still_being_written_waits_for_its_end(tmp_path):
 
 
 def test_refusal_shapes():
-    _, ev = feed(prompt() + reply("refusal", text=""))
-    assert ev == [("refusal", "stop_reason=refusal")]
-    _, ev = feed(rec(type="system", subtype="model_refusal_fallback", content="flagged"))
-    assert ev == [("refusal", "system/model_refusal_fallback")]
-    _, ev = feed(api_error("API Error: safeguards flagged this message " + "x" * 500))
-    assert ev and ev[0][0] == "aup"
-    _, ev = feed(api_error("Usage Policy"), refusal=None)
-    assert ev == []
+    _, refused = feed(prompt() + reply("refusal", text=""))
+    assert refused == ("refusal", "stop_reason=refusal")
+    _, refused = feed(rec(type="system", subtype="model_refusal_fallback", content="flagged"))
+    assert refused == ("refusal", "system/model_refusal_fallback")
+    _, refused = feed(api_error("API Error: safeguards flagged this message " + "x" * 500))
+    assert refused[0] == "aup"
+    _, refused = feed(api_error("Usage Policy"), refusal=None)
+    assert refused is None
     # What the model says is an answer, however short and whatever its words.
-    _, ev = feed(reply(text="The document is called Usage Policy, it is on their site."))
-    assert ev == []
+    _, refused = feed(reply(text="The document is called Usage Policy, it is on their site."))
+    assert refused is None
+
+
+def test_a_refusal_stands_until_another_turn_starts():
+    refused = prompt() + reply("refusal", text="")
+    s, _ = feed(refused + turn_end())
+    assert s.refused and (s.turns, s.good) == (1, 0)
+    # The same turn going on with a fallback model is still a refused one.
+    s, _ = feed(refused + tool_use() + tool_result() + reply("end_turn") + turn_end())
+    assert s.refused and s.good == 0
+    s, _ = feed(refused + turn())
+    assert s.refused is None and (s.turns, s.good) == (2, 1)
+    s, _ = feed(prompt() + api_error())  # ended, but by no reply
+    assert (s.turns, s.good) == (1, 0)
 
 
 # --- what the pane renders ----------------------------------------------------
@@ -455,6 +468,19 @@ def test_a_reply_that_quotes_refusal_wording_does_nothing(tmp_path):
     r = Rig(tmp_path)
     r.run(40, [(1, lambda: r.write(turn(text="The document is called Usage Policy, it is on their site.")))])
     assert r.sent == [] and r.notes == []
+
+
+def test_a_refusal_that_returns_calls_a_person_instead_of_clearing_again(tmp_path):
+    r = Rig(tmp_path)
+    refuse = [True]
+    r.on_prompt = lambda text: r.write(prompt(text) + reply("refusal", text="") if refuse[0] else turn())
+    r.run(3600, [(1, lambda: r.write(prompt(), reply("refusal", text="")))])
+    assert r.clears() == ["/clear"] and len(r.sent) == 2  # and the resume prompt, refused too
+    assert [e for e, _ in r.notes] == ["forced-clear", "stuck"]
+    # A person gets a turn through: the next refusal is a new story.
+    refuse[0] = False
+    r.run(200, [(1, lambda: r.write(turn())), (100, lambda: r.write(prompt(), reply("refusal", text="")))])
+    assert len(r.clears()) == 2 and [e for e, _ in r.notes] == ["forced-clear", "stuck", "forced-clear"]
 
 
 def test_idle_clear_needs_time_and_turns(tmp_path):
