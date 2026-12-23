@@ -64,6 +64,7 @@ SETTLE_SEC = 10
 REFUSAL_TEXT = (r"unable to respond to this request|appears to violate our Usage Policy"
                 r"|Usage Policy|safeguards flagged this message|Cyber Verification Program")
 
+PENDING_KEYS = ("pendingBackgroundAgentCount", "pendingWorkflowCount")
 CTX_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
@@ -94,6 +95,10 @@ class Session:
         self.turns = 0
         self.good = 0  # turns whose reply came to its own end, and no refusal in them
         self.refused: tuple[str, str] | None = None  # ("refusal" | "aup", reason)
+        # Background agents and workflows the last turn left running, by Claude
+        # Code's own count: each one's end starts a turn. A shell is not counted,
+        # there or here: a server or a tail never ends.
+        self.pending = 0
         self.last_activity = now
 
     def read(self) -> list[dict]:
@@ -142,6 +147,7 @@ class Session:
             if "refusal" in sub.lower():
                 self._end(("refusal", f"system/{sub}"))
             elif sub == "turn_duration":
+                self.pending = sum(rec.get(k) or 0 for k in PENDING_KEYS)
                 self._end()
             elif sub == "local_command":  # /model, /clear, ...: no model turn
                 self.pending_input = False
@@ -170,7 +176,7 @@ class Session:
 
     def cut(self, now: float) -> None:
         """The process that wrote this is gone, and a turn it had with it."""
-        self.state, self.pending_input, self.last_activity = IDLE, False, now
+        self.state, self.pending_input, self.pending, self.last_activity = IDLE, False, 0, now
 
     def _end(self, refused: tuple[str, str] | None = None) -> None:
         self.refused = self.refused or refused
@@ -179,6 +185,10 @@ class Session:
         if self.state == ENDING and not self.refused:
             self.good += 1
         self.state = IDLE
+
+    def idle(self, now: float) -> float:
+        """Seconds without anything to do. A session that waits for its agents has something."""
+        return 0 if self.pending else now - self.last_activity
 
     def current(self, now: float) -> str:
         if self.pending_input:
@@ -1251,9 +1261,8 @@ class Watchdog:
             warn, forced = kind == "aup", True
         elif s.ctx >= c.ctx_limit(s.model):
             reason, warn, forced = f"context {s.ctx} >= {c.ctx_limit(s.model)}", True, False
-        elif (c.idle_sec and now - s.last_activity >= c.idle_sec
-              and s.turns >= c.idle_min_turns):
-            reason, warn, forced = f"idle {int(now - s.last_activity)}s", True, False
+        elif c.idle_sec and s.idle(now) >= c.idle_sec and s.turns >= c.idle_min_turns:
+            reason, warn, forced = f"idle {int(s.idle(now))}s", True, False
         else:
             self._nudge(now)
             return
@@ -1277,7 +1286,7 @@ class Watchdog:
 
     def _nudge(self, now: float) -> None:
         c, s = self.cfg, self.session
-        idle = now - s.last_activity
+        idle = s.idle(now)
         if c.nudge_sec and idle >= c.nudge_sec and now - self.last_nudge >= c.nudge_sec:
             if self._type(fmt(c.nudge_prompt, label=c.label, idle=int(idle)), "nudge", escalate=False):
                 self.last_nudge = now

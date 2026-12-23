@@ -70,7 +70,7 @@ character that is not a letter or a digit turned into `-`.
 | refusal | an assistant record with `stop_reason: refusal`, or a system record whose subtype names a refusal | no: a refusing session cannot act on one | yes |
 | refusal text | `WATCHDOG_REFUSAL_PATTERN` matches the error record Claude Code writes in place of a reply | yes | yes |
 | context | the last reply read `WATCHDOG_MAX_CTX` or more tokens (`input` + `cache_read` + `cache_creation`) | yes | no |
-| idle | no transcript activity for `WATCHDOG_IDLE_SEC`, and at least `WATCHDOG_IDLE_MIN_TURNS` turns since the last clear | yes | no |
+| idle | no transcript activity for `WATCHDOG_IDLE_SEC`, and at least `WATCHDOG_IDLE_MIN_TURNS` turns since the last clear, and no background agent or workflow running | yes | no |
 | manual | SIGUSR1 | yes | no |
 | nudge | no activity for `WATCHDOG_NUDGE_SEC`: types `WATCHDOG_NUDGE_PROMPT`, never clears | | |
 
@@ -78,6 +78,10 @@ character that is not a letter or a digit turned into `-`.
 tool calls: a prompt, a tool call, a tool result, or queued input taken for the next turn mean busy;
 `system/turn_duration`, an interrupt, an API error, a refusal or a local command (`/model`, `/clear`)
 mean idle. A reply that stopped (`end_turn`) is idle once `turn_duration` follows, or after 10 s.
+A session that waits for its background agents or workflows is not idle for the idle clear and the
+nudge, by the count Claude Code writes in `turn_duration`; background shells are not in it. The other
+clears do not wait: agents, workflows and shells live through a `/clear` and report to the new
+session, which knows of them only what the notes say.
 Bookkeeping records (titles, cost, attachments) do not count. Nothing is typed while a turn runs:
 a `/clear` typed then waits in Claude Code's queue until the turn ends.
 

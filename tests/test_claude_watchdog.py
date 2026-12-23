@@ -59,8 +59,8 @@ def stop_hooks():
     return rec(type="system", subtype="stop_hook_summary", hookCount=1, preventedContinuation=False)
 
 
-def turn_end():
-    return rec(type="system", subtype="turn_duration", durationMs=1200)
+def turn_end(**pending):
+    return rec(type="system", subtype="turn_duration", durationMs=1200, **pending)
 
 
 def dequeue():
@@ -527,6 +527,26 @@ def test_idle_clear_needs_time_and_turns(tmp_path):
     assert r.sent == []  # one turn since the clear: nothing to gain
     r.run(700, [(1, lambda: r.write(turn()))])
     assert is_warning(r.sent[0]) and "idle 6" in r.sent[0]
+    assert r.clears() == ["/clear"]
+
+
+@pytest.mark.parametrize("left", ["pendingBackgroundAgentCount", "pendingWorkflowCount"])
+def test_a_session_that_waits_for_its_agents_is_not_idle(tmp_path, left):
+    waiting = turn() + prompt() + reply() + turn_end(**{left: 1})
+    r = Rig(tmp_path, history=waiting, idle_sec=600, nudge_sec=300)
+    r.run(7200)
+    assert r.sent == []
+    r.write(prompt("<task-notification>..."), reply(), turn_end())  # it ended
+    r.run(200)
+    assert r.sent == []
+    r.run(150)
+    assert len(r.sent) == 1 and r.sent[0].startswith("WATCHDOG NUDGE")
+
+
+def test_the_context_limit_does_not_wait_for_agents(tmp_path):
+    # They live through a /clear, and report to the session that follows it.
+    r = Rig(tmp_path, history=prompt() + reply(ctx=OVER) + turn_end(pendingBackgroundAgentCount=2))
+    r.run(20)
     assert r.clears() == ["/clear"]
 
 
