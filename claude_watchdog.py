@@ -910,27 +910,32 @@ def _answer(ok: bool, why: str, code: int) -> dict:
     return {"ok": ok, "why": why, "exit": code}
 
 
-def _lock(path: Path) -> int | None:
+def _lock(path: Path) -> int:
     """Take a flock on path (a directory will do): the descriptor that holds
-    it, or None while another process has it."""
+    it. BlockingIOError while another process has it."""
     fd = os.open(path, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    except OSError:
         os.close(fd)
-        return None
+        raise
     return fd
 
 
 def _locked(path: Path) -> bool:
     """Whether some process holds a flock on path."""
     try:
-        fd = _lock(path)
+        os.close(_lock(path))
+    except BlockingIOError:
+        return True
     except OSError:
-        return False
-    if fd is not None:
-        os.close(fd)
-    return fd is None
+        pass
+    return False
+
+
+def _transcripts(d: Path) -> set[Path]:
+    """Path.glob would take a directory that cannot be read for an empty one."""
+    return {d / name for name in os.listdir(d) if name.endswith(".jsonl")}
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -981,6 +986,7 @@ class Watchdog:
         self.last_clear = float("-inf")
         self.last_nudge = float("-inf")
         self.turns_at_warn: int | None = 0  # None: the pending clear gave no warning
+        self.blind = False              # the last look could not read the session's folder
         self.blocked_since: float | None = None
         self.alerted = False
         self._attempted = False
@@ -1019,14 +1025,6 @@ class Watchdog:
     def run(self) -> int:
         signal.signal(signal.SIGUSR1, self._sigusr1)
         c = self.cfg
-        try:
-            held = self.hold()
-        except OSError as e:
-            self.log(f"cannot lock {c.project_dir}: {e.strerror or e}")
-            return 1
-        if not held:
-            self.log(f"another claude-watchdog watches {c.project_dir}: two would both type, exiting")
-            return 1
         limit = f"{c.max_ctx_pct:g}%" if c.max_ctx_pct is not None else str(c.max_ctx_tokens)
         self.log(f"watching {c.project_dir}, {c.binding()}; max context {limit}, "
                  f"idle {c.idle_sec}s, nudge {c.nudge_sec}s")
@@ -1051,7 +1049,16 @@ class Watchdog:
     def tick(self) -> None:
         now = self.clock.time()
         self._attempted = False
-        self._follow(now)
+        try:
+            self._follow(now)
+        except OSError as e:  # blind, or one too many: hands off, and somebody is told
+            why = "another claude-watchdog watches it" if isinstance(e, BlockingIOError) else e.strerror or e
+            self.blind = True
+            self._blocked("the watch", f"{self.cfg.project_dir}: {why}", True)
+            return
+        if self.blind:
+            self.blind = False
+            self._unblocked("watching again")
         if self.session is not None and self.session.good != self.good:
             self.good = self.session.good
             self.tried.clear()
@@ -1074,10 +1081,9 @@ class Watchdog:
 
     def _follow(self, now: float) -> None:
         d = self.cfg.project_dir
-        try:
-            files = set(d.glob("*.jsonl")) if d.is_dir() else set()
-        except OSError:
-            files = set()
+        if self._lock is None:
+            self.hold()
+        files = _transcripts(d)
         if self.seen is None and not self._restore(files, now):
             self.seen = files
             if files:
@@ -1489,16 +1495,15 @@ class Watchdog:
     # requests: `claude_watchdog.py request` drops one into the spool and holds
     # a lock on it while it waits; served on the poll, one that typed per tick.
 
-    def hold(self) -> bool:
-        """Be the one watchdog of this session. Whoever starts this process
-        starts it again: the lock may be held by one on its way out, or for an
-        instant by a requester looking whether anybody serves."""
+    def hold(self) -> None:
+        """Be the one watchdog of this session, or raise: two would both type.
+        Tried at every look: the lock may be held by one on its way out, or for
+        an instant by a requester looking whether anybody serves."""
         try:
             self.cfg.project_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass  # another user's, not there yet: taking the lock says so
         self._lock = _lock(self.cfg.project_dir)
-        return self._lock is not None
 
     def serve_requests(self) -> None:
         if self.cfg.state_dir is None:
@@ -1667,12 +1672,15 @@ class Watchdog:
             # session that waits for its resume prompt does not show it.
             return self._blocked(what, f"pane {pane}: {block}",
                                  escalate and (not view.typed or self.phase == RESUMING))
+        self._unblocked(f"pane {pane} usable again")
+        return self._send(pane, text, what) is None
+
+    def _unblocked(self, text: str) -> None:
         self.note("block", None)
         if self.alerted:
             self.alerted = False
-            self.notify("recovered", f"{self.cfg.label}: pane {pane} usable again")
+            self.notify("recovered", f"{self.cfg.label}: {text}")
         self.blocked_since = None
-        return self._send(pane, text, what) is None
 
     def _blocked(self, what: str, why: str, escalate: bool) -> bool:
         now = self.clock.time()
@@ -1738,12 +1746,11 @@ def status(cfg: Config, tmux, now: float, watchd: Watchd | None = None) -> list[
     """One look, measured now: the same reading the watch loop acts on."""
     lines = []
     try:
-        files = list(cfg.project_dir.glob("*.jsonl"))
-    except OSError:
-        files = []
-    path = _newest(files)
+        path, why = _newest(_transcripts(cfg.project_dir)), "none"
+    except OSError as e:
+        path, why = None, e.strerror
     if path is None:
-        lines.append(f"transcript: none in {cfg.project_dir}")
+        lines.append(f"transcript: {why} in {cfg.project_dir}")
     else:
         mtime = path.stat().st_mtime
         s = Session(path, mtime)

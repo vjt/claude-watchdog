@@ -366,7 +366,9 @@ class Rig:
         self.start = self.clock.now
 
     def restart(self):
-        """A new watchdog process: what is not on disk is forgotten."""
+        """A new watchdog process: what is not on disk is forgotten, a lock is let go."""
+        if getattr(self, "wd", None) and self.wd._lock is not None:
+            os.close(self.wd._lock)
         self.wd = wd.Watchdog(self.cfg, clock=self.clock, tmux=self.tmux, out=self.logs.append,
                               notify=self._noted, watchd=self.watchd)
 
@@ -1570,7 +1572,7 @@ def ask(r, req, seconds=2):
 
 def serving(tmp_path, **kw):
     r = Rig(tmp_path, **kw)
-    assert r.wd.hold()
+    r.wd.hold()
     r.wd.serve_requests()
     return r
 
@@ -1625,20 +1627,42 @@ def test_nothing_is_typed_without_a_request(tmp_path):
 
 
 def test_one_watchdog_per_session_whatever_its_label(tmp_path):
-    r = Rig(tmp_path, history=turn(ctx=OVER), label="one")
-    other = wd.Watchdog(replace(r.cfg, label="two", state_dir=tmp_path / "other"), clock=r.clock,
-                        tmux=r.tmux, out=r.logs.append)
-    assert not wd._locked(r.dir)
-    assert r.wd.hold() and wd._locked(r.dir)
-    handler = signal.getsignal(signal.SIGUSR1)
+    r = Rig(tmp_path, history=turn(), label="one", escalate_sec=300)
+    notes = []
+    other = wd.Watchdog(replace(r.cfg, label="two", state_dir=tmp_path / "other"), clock=r.clock, tmux=r.tmux,
+                        out=r.logs.append, notify=lambda event, text, extra=None: notes.append((event, text)))
+    r.wd.tick()
+    r.write(turn(ctx=OVER))
+    for _ in range(200):
+        other.tick()
+        r.clock.sleep(2)
+    assert r.sent == []  # it types nothing, and a person is told, once
+    assert [e for e, _ in notes] == ["escalate"] and "another claude-watchdog watches it" in notes[0][1]
+    os.close(r.wd._lock)  # the first one leaves: the second takes over
+    other.tick()
+    assert is_warning(r.sent[0]) and [e for e, _ in notes] == ["escalate", "recovered"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_a_folder_that_cannot_be_read_is_not_an_empty_one(tmp_path):
+    # Another user's folder loses its ACL to a chmod: the last thing read from
+    # it stays true for ever, and the session looks idle.
+    r = Rig(tmp_path, history=turn() * 3, idle_sec=3600, escalate_sec=300)
+    r.run(100)
+    r.dir.chmod(0)
     try:
-        assert other.run() == 1  # it leaves before it types or serves anything
+        r.run(7200)
+        assert r.sent == [] and [e for e, _ in r.notes] == ["escalate"]
+        assert "the watch blocked for 300s" in r.notes[0][1] and "Permission denied" in r.notes[0][1]
+        assert wd.status(r.cfg, r.tmux, r.clock.now)[0].startswith("transcript: Permission denied in ")
+        r.restart()  # nor does a new one take it for a session that has not started yet
+        r.notes.clear()
+        r.run(600)
+        assert r.sent == [] and [e for e, _ in r.notes] == ["escalate"]
     finally:
-        signal.signal(signal.SIGUSR1, handler)
-    assert r.sent == [] and not (tmp_path / "other").exists()
-    assert any("another claude-watchdog watches" in line for line in r.logs)
-    os.close(r.wd._lock)
-    assert other.hold()  # the first one left
+        r.dir.chmod(0o700)
+    r.run(10)
+    assert [e for e, _ in r.notes] == ["escalate", "recovered"] and r.wd.session.turns == 3
 
 
 def test_answer_sends_only_the_digit_and_sees_the_dialog_go(tmp_path):
@@ -1752,7 +1776,7 @@ def instance(tmp_path, monkeypatch):
         while not stop.is_set():
             r.wd.tick()
             time.sleep(0.02)
-    assert r.wd.hold()
+    r.wd.hold()
     r.wd.serve_requests()
     t = threading.Thread(target=serve, daemon=True)
     t.start()
@@ -1807,7 +1831,7 @@ def test_request_with_nobody_serving_fails_at_once(tmp_path, monkeypatch, capsys
 def test_request_not_taken_in_time_is_withdrawn(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     r = Rig(tmp_path, history=turn())  # serves, but never polls
-    assert r.wd.hold()
+    r.wd.hold()
     r.wd.serve_requests()
     conf = tmp_path / "home" / ".config" / "claude-watchdog"
     conf.mkdir(parents=True)

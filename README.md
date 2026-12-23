@@ -272,9 +272,11 @@ then stopped is answered by the next one with an error: it may have run. One req
 per poll; the next waits for the next poll, which sees what the first started.
 
 The watchdog holds a `flock` on the session's transcript directory as long as it runs. A session has
-one watchdog, whatever its label: a second one exits, since both would type. And a `request` with
-nobody to answer it fails at once instead of waiting. A request still waiting when `--timeout` runs out is withdrawn and never runs;
-one already taken may have run, and the answer says which.
+one watchdog, whatever its label: a second one types nothing, sends `escalate` after
+`WATCHDOG_ESCALATE_SEC`, and takes over when the first ends. So does one that cannot read the
+directory. And a `request` with nobody to answer it fails at once instead of waiting. A request
+still waiting when `--timeout` runs out is withdrawn and never runs; one already taken may have run,
+and the answer says which.
 
 ## Configuration
 
@@ -317,7 +319,8 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 
 **Another user's session.** The watchdog must run as the tmux server's owner. To watch a session
 that runs as another user, give the watchdog's user read access to that user's transcript
-directory with a default ACL, and set `WATCHDOG_GRANT_AS` to that user: Claude Code creates each
+directory with a default ACL (a `chmod` of any directory on the way masks it: the watchdog is blind
+then, and says so), and set `WATCHDOG_GRANT_AS` to that user: Claude Code creates each
 transcript `0600`, which masks the inherited ACL, and the watchdog raises the mask with
 `sudo -n -u <user> setfacl -m m::r <transcript>` (allow that in sudoers).
 
