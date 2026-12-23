@@ -67,7 +67,7 @@ character that is not a letter or a digit turned into `-`.
 | trigger | fires when | warning first | announced |
 |---|---|---|---|
 | refusal | an assistant record with `stop_reason: refusal`, or a system record whose subtype names a refusal | no: a refusing session cannot act on one | yes |
-| refusal text | `WATCHDOG_REFUSAL_PATTERN` matches an API error record, or a reply under 400 characters | yes | yes |
+| refusal text | `WATCHDOG_REFUSAL_PATTERN` matches the error record Claude Code writes in place of a reply | yes | yes |
 | context | the last reply read `WATCHDOG_MAX_CTX` or more tokens (`input` + `cache_read` + `cache_creation`) | yes | no |
 | idle | no transcript activity for `WATCHDOG_IDLE_SEC`, and at least `WATCHDOG_IDLE_MIN_TURNS` turns since the last clear | yes | no |
 | manual | SIGUSR1 | yes | no |
@@ -258,7 +258,7 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 | `WATCHDOG_NUDGE_PROMPT` | asks to pick up waiting work or say there is none | the nudge |
 | `WATCHDOG_FORCED_CLEAR_MSG` | `{label}: forced /clear ({reason}), ...` | text of the `forced-clear` notification |
 | `WATCHDOG_UNSTOP_PROMPT` | `[voce] {by} ha ripristinato la sessione dopo l'Esc` | typed for an `unstop` request; `{by}` is who asked |
-| `WATCHDOG_REFUSAL_PATTERN` | API refusal wording | regex for refusal text; empty = structural refusals only |
+| `WATCHDOG_REFUSAL_PATTERN` | API refusal wording | regex for refusal text in an API error record; empty = structural refusals only |
 | `WATCHDOG_NOTIFY_CMD` | | notification command; unset = log only |
 | `WATCHDOG_LABEL` | `claude-watchdog` | name in notifications |
 | `WATCHDOG_GRANT_AS` | | see below |

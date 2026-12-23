@@ -5,7 +5,7 @@ It reads the session's transcript (~/.claude/projects/<dir>/*.jsonl) and its
 tmux pane, and types `/clear` and then a resume prompt into the pane when
 
   refusal  the API refused: stop_reason "refusal", a system record whose
-           subtype names a refusal, or a short refusal text
+           subtype names a refusal, or an API error with refusal wording
   context  the last reply read WATCHDOG_MAX_CTX or more tokens of context
   idle     nothing happened in the transcript for WATCHDOG_IDLE_SEC
   manual   the process got SIGUSR1
@@ -55,12 +55,11 @@ CONTINUES = {"tool_use", "pause_turn", None}
 # never comes.
 SETTLE_SEC = 10
 
-# API refusal wording. Only the structural markers are reliable; the text is a
-# fallback for an API error record, or a reply short enough to be nothing else:
-# a reply that discusses the Usage Policy is not a refusal.
+# API refusal wording, looked for only in the error record Claude Code writes in
+# place of a reply: there the words are the API's. In a reply they are the
+# model's, who may be quoting somebody.
 REFUSAL_TEXT = (r"unable to respond to this request|appears to violate our Usage Policy"
                 r"|Usage Policy|safeguards flagged this message|Cyber Verification Program")
-REFUSAL_TEXT_MAX = 400
 
 CTX_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
@@ -160,16 +159,9 @@ class Session:
             return ("refusal", "stop_reason=refusal")
         if synthetic:  # an API error stands in for the reply: the turn is over
             self._end()
-        elif stop in CONTINUES:
-            self.state = BUSY
-        else:
-            self.state = ENDING
-        if refusal_re:
-            text = _text(msg.get("content"))
-            if text and (synthetic or len(text) <= REFUSAL_TEXT_MAX):
-                m = refusal_re.search(text)
-                if m:
-                    return ("aup", f"refusal text {m.group(0)!r}")
+            m = refusal_re.search(_text(msg.get("content"))) if refusal_re else None
+            return ("aup", f"refusal text {m.group(0)!r}") if m else None
+        self.state = BUSY if stop in CONTINUES else ENDING
         return None
 
     def _end(self) -> None:

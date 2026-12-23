@@ -35,6 +35,11 @@ def reply(stop="end_turn", ctx=None, text="ok", model="claude-test", **extra):
     return rec(type="assistant", requestedModel=model, message=msg, **extra)
 
 
+def api_error(text="API Error: overloaded"):
+    """What Claude Code writes in place of a reply when the API gave an error."""
+    return reply("stop_sequence", text=text, model="<synthetic>", isApiErrorMessage=True)
+
+
 def tool_use(ctx=None):
     msg = {"model": "claude-test", "stop_reason": "tool_use",
            "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}
@@ -124,8 +129,7 @@ def test_local_command_is_idle_and_no_turn():
 def test_interrupt_and_api_error_end_the_turn():
     s, _ = feed(prompt() + tool_use() + prompt("[Request interrupted by user]"))
     assert s.current(0) == wd.IDLE and s.turns == 1
-    s, _ = feed(prompt() + reply("stop_sequence", text="API Error: overloaded",
-                                 model="<synthetic>", isApiErrorMessage=True))
+    s, _ = feed(prompt() + api_error())
     assert s.current(0) == wd.IDLE
 
 
@@ -139,7 +143,7 @@ def test_context_is_the_last_main_reply():
                 + rec(type="assistant", isSidechain=True, message={
                     "model": "m", "stop_reason": "end_turn", "content": [],
                     "usage": {"cache_read_input_tokens": 900_000}})
-                + reply("stop_sequence", text="API Error", model="<synthetic>", isApiErrorMessage=True))
+                + api_error())
     assert s.ctx == 120_000 and s.model == "claude-test"
 
 
@@ -159,15 +163,12 @@ def test_refusal_shapes():
     assert ev == [("refusal", "stop_reason=refusal")]
     _, ev = feed(rec(type="system", subtype="model_refusal_fallback", content="flagged"))
     assert ev == [("refusal", "system/model_refusal_fallback")]
-    _, ev = feed(reply("stop_sequence", model="<synthetic>", isApiErrorMessage=True,
-                       text="API Error: safeguards flagged this message " + "x" * 500))
+    _, ev = feed(api_error("API Error: safeguards flagged this message " + "x" * 500))
     assert ev and ev[0][0] == "aup"
-    _, ev = feed(reply(text="I'm unable to respond to this request."))
-    assert ev and ev[0][0] == "aup"
-    # A real answer that discusses the policy is an answer.
-    _, ev = feed(reply(text="Here is what the Usage Policy says about it: " + "words " * 100))
+    _, ev = feed(api_error("Usage Policy"), refusal=None)
     assert ev == []
-    _, ev = feed(reply(text="Usage Policy"), refusal=None)
+    # What the model says is an answer, however short and whatever its words.
+    _, ev = feed(reply(text="The document is called Usage Policy, it is on their site."))
     assert ev == []
 
 
@@ -444,10 +445,16 @@ def test_refusal_clears_without_warning_and_announces(tmp_path):
 
 def test_refusal_text_warns_then_clears_and_announces(tmp_path):
     r = Rig(tmp_path)
-    r.run(40, [(1, lambda: r.write(prompt(), reply(text="I'm unable to respond to this request."),
+    r.run(40, [(1, lambda: r.write(prompt(), api_error("API Error: unable to respond to this request"),
                                    turn_end()))])
     assert is_warning(r.sent[0]) and r.sent[1] == "/clear"
     assert [e for e, _ in r.notes] == ["forced-clear"]
+
+
+def test_a_reply_that_quotes_refusal_wording_does_nothing(tmp_path):
+    r = Rig(tmp_path)
+    r.run(40, [(1, lambda: r.write(turn(text="The document is called Usage Policy, it is on their site.")))])
+    assert r.sent == [] and r.notes == []
 
 
 def test_idle_clear_needs_time_and_turns(tmp_path):
