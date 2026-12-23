@@ -252,7 +252,8 @@ def test_pane_view(text, box, busy, dialog, typed):
 
 class FakePane:
     def __init__(self, id="%1", window="main", cmd="claude", path="/work/session", index="0", pid="100", role=""):
-        self.row = dict(id=id, window=window, index=index, cmd=cmd, path=path, pid=pid, role=role)
+        self.row = dict(id=id, window=window, index=index, cmd=cmd, path=path, pid=pid, role=role,
+                        server="1", dead="0", status="", signal="", start="")
         self.typed = ""
         self.busy = False
         self.screen = None      # a fixed screen instead of the rendered one
@@ -267,12 +268,15 @@ class FakeTmux:
         self.procs = []
         self.keys = []          # every type() and key(), in order
         self.on_dialog_key = None  # (pane, key) for keys sent while a fixed screen shows
+        self.on_shell = lambda text: None  # a line entered in a pane that runs a shell
+        self.up = True          # whether the server runs
+        self.answers = True     # and answers
 
     def _p(self, pane):
         return next(p for p in self.list if p.row["id"] == pane)
 
     def panes(self):
-        return [dict(p.row) for p in self.list]
+        return [dict(p.row) for p in self.list] if self.up and self.answers else None
 
     def capture(self, pane):
         p = self._p(pane)
@@ -304,6 +308,9 @@ class FakeTmux:
             p.typed = p.typed[:(len(p.typed) - 1) // 71 * 71] if p.typed else ""
         elif key == "Enter" and p.typed:
             text, p.typed = p.typed, ""
+            if p.row["cmd"] == "bash":
+                self.on_shell(text)
+                return True
             self.submitted.append(text)
             if self.on_submit:
                 self.on_submit(text)
@@ -311,6 +318,17 @@ class FakeTmux:
 
     def processes(self):
         return self.procs
+
+    def keep_if_killed(self, pane):
+        self._p(pane).kept = True
+        return True
+
+    def respawn(self, pane, cwd):
+        row = self._p(pane).row
+        if row["dead"] != "1":
+            return False
+        row.update(dead="0", status="", signal="", cmd="bash")
+        return True
 
 
 class Clock:
@@ -424,7 +442,7 @@ def test_context_clear_waits_for_the_warning_turn_to_end(tmp_path):
     assert r.clears() == ["/clear"]
     # /clear only after the warning's turn ended, then the resume prompt in
     # the new transcript.
-    assert r.sent[2].startswith("Resumed after an automatic /clear (context 350000")
+    assert r.sent[2].startswith("Resumed by the watchdog (context 350000")
     assert r.file.name == "s1.jsonl" and r.wd.phase == wd.ARMED
     assert r.notes == []  # routine clears are not announced
 
@@ -596,7 +614,7 @@ def test_the_resume_prompt_is_owed_until_it_goes_in(tmp_path):
     assert [e for e, _ in r.notes] == ["escalate"] and "someone is typing" in r.notes[0][1]
     r.pane.typed = ""
     r.run(10)
-    assert r.sent[-1].startswith("Resumed after") and [e for e, _ in r.notes] == ["escalate", "recovered"]
+    assert r.sent[-1].startswith("Resumed") and [e for e, _ in r.notes] == ["escalate", "recovered"]
 
 
 @pytest.mark.parametrize("stopped", ["before the new transcript", "after it", "before writing down the /clear"])
@@ -619,7 +637,7 @@ def test_a_restart_does_not_forget_the_resume_prompt(tmp_path, stopped):
         r.restart()
         land("/clear")
     r.run(10)
-    assert r.clears() == ["/clear"] and r.sent[-1].startswith("Resumed after an automatic /clear (context 350000")
+    assert r.clears() == ["/clear"] and r.sent[-1].startswith("Resumed by the watchdog (context 350000")
     r.restart()  # nothing owed any more
     r.run(100)
     assert len(r.sent) == 3 and r.wd.phase == wd.ARMED
@@ -799,6 +817,301 @@ def test_pane_binding_by_process_tree_where_tmux_shows_node():
     t.procs = [("10", "1", "-sh"), ("11", "10", "node /usr/local/bin/claude --resume"),
                ("20", "1", "-sh"), ("21", "20", "tail -f claude.log")]
     assert wd.find_pane(binding(), t) == ("%1", "")
+
+
+# --- the session's process: killed, left by itself, closed -------------------------
+
+
+class Life:
+    """The process a Rig's session runs in, a claude in the pane's shell, and
+    what tmux shows of each way it can end."""
+
+    def __init__(self, r, monkeypatch, start="claude --continue || exit"):
+        self.r, self.row, self.pid, self.boot = r, r.pane.row, 0, 5
+        self.row["start"] = start
+        self.started = []      # the @start lines entered in the pane's shell
+        monkeypatch.setattr(wd, "_alive", lambda pid: pid == self.pid or (pid == 1 and r.tmux.up))
+        r.tmux.on_shell = self._shell
+        self.begin()
+
+    def begin(self, row=None):
+        self.row = row or self.row
+        self.pid += 1000
+        self.row["cmd"] = "claude"
+        self.r.tmux.procs = [(self.row["pid"], "1", "-bash"), (str(self.pid), self.row["pid"], "claude --continue")]
+
+    def _end(self, **row):
+        self.pid += 1  # no process has it
+        self.r.tmux.procs = [(self.row["pid"], "1", "-bash")]
+        self.row.update(cmd="bash", **row)
+
+    def killed(self, signal="9", status=""):
+        """The pane's whole process group, by the system: tmux keeps the pane."""
+        assert self.r.pane.kept
+        self._end(dead="1", signal=signal, status=status)
+
+    def exits(self):
+        self._end()  # /exit: status 0, and `|| exit` leaves the shell there
+
+    def _shell(self, text):
+        self.started.append(text)
+        self.boots_at = self.r.clock.now + self.boot
+
+    def run(self, seconds):
+        """Time passes; a claude started in the pane is up `boot` seconds later."""
+        for _ in range(int(seconds / 2)):
+            if self.started and getattr(self, "boots_at", None) and self.r.clock.now >= self.boots_at:
+                self.boots_at = None
+                self.begin()
+            self.r.run(2)
+
+    @property
+    def events(self):
+        return [e for e, _ in self.r.notes]
+
+
+def test_a_killed_session_is_told_started_again_and_resumed(tmp_path, monkeypatch):
+    # Killed in the middle of a turn with everything in its pane: the
+    # transcript says busy for ever, and nobody else notices.
+    r = Rig(tmp_path, history=turn())
+    life = Life(r, monkeypatch)
+    life.run(10)
+    r.write(prompt(), tool_use())
+    life.run(10)
+    life.killed()
+    life.run(2)
+    assert life.events == ["gone"] and life.started == ["claude --continue || exit"]  # at once
+    assert r.notes[0][1] == "claude-watchdog: its process ended with signal 9: started again in pane %1"
+    life.run(20)
+    assert r.sent == ["Resumed by the watchdog (its process ended with signal 9): re-read your notes or "
+                      "memory files and carry on from there."]
+    life.run(600)
+    assert life.events == ["gone", "recovered"] and len(life.started) == 1 and len(r.sent) == 1
+
+
+def test_a_session_killed_again_at_once_is_not_started_for_ever(tmp_path, monkeypatch):
+    r = Rig(tmp_path, history=turn())
+    life = Life(r, monkeypatch)
+    life.run(10)
+    r.on_prompt = lambda text: r.write(prompt(text), tool_use())  # the resume prompt's turn runs on
+    life.killed()
+    life.run(60)
+    assert len(r.sent) == 1 and life.events == ["gone", "recovered"]
+    life.killed()
+    life.run(3600)
+    assert life.events == ["gone", "recovered", "stuck"] and len(life.started) == 1
+    assert "ended again, with signal 9, and no turn ended in between" in r.notes[-1][1]
+    # Somebody starts it: it still gets its resume prompt, and once a turn
+    # ended the next kill is an incident of its own.
+    r.on_prompt = lambda text: r.write(turn())
+    life.row.update(dead="0")
+    life.begin()
+    life.run(60)
+    assert len(r.sent) == 2 and life.events[3:] == ["recovered"]
+    life.killed(signal="", status="137")  # the claude alone: its shell passed the status on
+    life.run(60)
+    assert life.events[4:] == ["gone", "recovered"] and len(life.started) == 2 and len(r.sent) == 3
+
+
+def test_a_turn_that_ended_just_before_the_kill_counts(tmp_path, monkeypatch):
+    r = Rig(tmp_path, history=turn())
+    life = Life(r, monkeypatch)
+    life.run(10)
+    r.on_prompt = lambda text: r.write(prompt(text), tool_use())
+    life.killed()
+    life.run(20)
+    r.write(reply(), turn_end())  # both between two looks
+    life.killed()
+    life.run(20)
+    assert life.events == ["gone", "recovered", "gone", "recovered"] and len(life.started) == 2
+
+
+def test_a_start_that_brings_nothing_back_calls_a_person(tmp_path, monkeypatch):
+    r = Rig(tmp_path, history=turn(), escalate_sec=300)
+    life = Life(r, monkeypatch)
+    life.run(10)
+    life.boot = 10**9
+    life.killed()
+    life.run(290)
+    assert life.events == ["gone"]
+    life.run(3600)
+    assert life.events == ["gone", "stuck"] and "not back 300s after" in r.notes[1][1]
+    assert len(life.started) == 1
+
+
+def test_a_killed_session_without_a_start_command_is_told_and_resumed_when_it_is_back(tmp_path, monkeypatch):
+    r = Rig(tmp_path, history=turn(), escalate_sec=300)
+    life = Life(r, monkeypatch, start="")
+    life.run(10)
+    life.killed()
+    life.run(900)
+    assert life.events == ["gone", "stuck"] and "no @start command" in r.notes[0][1] and life.started == []
+    pane = FakePane("%7", pid="700")  # by hand, in another pane; the dead one is still there
+    r.tmux.list.append(pane)
+    life.begin(pane.row)
+    life.run(20)
+    assert [t[:7] for t in r.sent] == ["Resumed"] and life.events[2:] == ["recovered"]
+
+
+@pytest.mark.parametrize("how", ["exit", "pane closed"])
+def test_a_session_somebody_ended_is_left_alone(tmp_path, monkeypatch, how):
+    r = Rig(tmp_path, history=turn() * 3, idle_sec=3600)
+    life = Life(r, monkeypatch)
+    life.run(3000)
+    life.exits()
+    if how == "pane closed":
+        r.tmux.list = [FakePane("%2", window="other", cmd="bash", path="/elsewhere")]
+    life.run(7200)
+    assert life.events == ["left"] and life.started == [] and r.sent == []
+    assert ("its pane is a shell now" if how == "exit" else "its pane was closed") in r.notes[0][1]
+    # The shell's own end, later, is not the session's.
+    life.row.update(dead="1", status="1")
+    life.run(60)
+    assert life.events == ["left"] and life.started == []
+    # Started again by hand: the watch goes on, without a word into it, and
+    # without counting the time it was away as idle.
+    r.tmux.list = [r.pane]
+    life.row.update(dead="0", status="")
+    life.begin()
+    life.run(3000)
+    assert r.wd.phase == wd.ARMED and r.sent == [] and life.events == ["left"]
+
+
+def test_a_shell_about_to_pass_the_kill_on_is_not_somebody_leaving(tmp_path, monkeypatch):
+    r = Rig(tmp_path, history=turn())
+    life = Life(r, monkeypatch)
+    life.run(10)
+    life.exits()  # claude was killed, and its shell has not ended yet
+    life.run(2)
+    assert r.wd.phase == wd.AWAY and r.notes == []
+    life.killed(signal="", status="137")
+    life.run(20)
+    assert life.events == ["gone", "recovered"] and len(life.started) == 1
+
+
+def test_a_session_gone_with_its_tmux_server_is_resumed_when_the_pane_is_rebuilt(tmp_path, monkeypatch):
+    r = Rig(tmp_path, history=turn() + prompt() + tool_use())
+    life = Life(r, monkeypatch)
+    life.run(10)
+    life.exits()
+    r.tmux.up = False
+    life.run(20)
+    assert life.events == ["gone"] and "ended with its tmux server: waiting for the pane" in r.notes[0][1]
+    # The new server numbers its panes from the start: %1 is somebody else's.
+    r.tmux.up, r.tmux.list = True, [FakePane("%1", window="other", path="/elsewhere"), FakePane("%2")]
+    for pane in r.tmux.list:
+        pane.row["server"] = "2"
+    r.pane = r.tmux.list[1]
+    life.begin(r.pane.row)
+    life.run(20)
+    assert life.events == ["gone", "recovered"] and life.started == [] and len(r.sent) == 1
+
+
+def test_a_session_killed_while_the_watchdog_was_down_is_resumed(tmp_path, monkeypatch):
+    r = Rig(tmp_path, history=turn() + prompt() + tool_use())
+    life = Life(r, monkeypatch)
+    life.run(10)
+    r.restart()
+    life.run(20)
+    assert r.sent == []  # a restart with the session alive changes nothing
+    assert any(f"the session is still process {life.pid} in pane %1" in line for line in r.logs)
+    # A reboot: the session is up again under another number, and its old one
+    # is some other program's.
+    old = life.pid
+    life.begin()
+    r.pane.row["server"] = "2"
+    monkeypatch.setattr(wd, "_alive", lambda pid: pid in (1, old, life.pid))
+    r.tmux.procs.append((str(old), "1", "/usr/sbin/something"))
+    r.restart()
+    life.run(20)
+    assert len(r.sent) == 1 and r.sent[0].startswith("Resumed") and "recovered" in life.events
+
+
+def test_a_suspended_session_is_not_gone(tmp_path, monkeypatch):
+    r = Rig(tmp_path, history=turn())
+    life = Life(r, monkeypatch)
+    life.run(10)
+    life.row["cmd"] = "bash"  # Ctrl-Z: its shell is in front, the process lives
+    life.run(600)
+    r.tmux.answers = False    # nor is one whose tmux does not answer
+    life.run(600)
+    assert r.notes == [] and r.wd.phase == wd.ARMED
+    life.exits()              # and no answer says nothing of how it ended
+    life.run(600)
+    assert r.notes == []
+    r.tmux.answers = True
+    life.run(10)
+    assert life.events == ["left"]
+
+
+def test_unstop_while_the_session_is_gone_says_so(tmp_path, monkeypatch):
+    r = serving(tmp_path, history=turn())
+    life = Life(r, monkeypatch)
+    life.run(10)
+    life.exits()
+    life.run(2)
+    assert ask(r, UNSTOP)["why"] == "the session's process is gone"
+
+
+# The same facts from a real tmux, on a server of its own: always `-S`, never
+# the one this runs in.
+@pytest.fixture
+def real_tmux(tmp_path):
+    if not shutil.which("tmux"):
+        pytest.skip("needs tmux")
+
+    def run(argv, **kw):
+        assert argv[0] in ("tmux", "ps")
+        own = ["tmux", "-S", str(tmp_path / "sock"), "-f", "/dev/null"] if argv[0] == "tmux" else ["ps"]
+        return subprocess.run([*own, *argv[1:]], **kw)
+    t = wd.Tmux(run=run)
+    claude = tmp_path / "claude"  # a process named claude that ends with status 0 on SIGTERM
+    claude.write_text("#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 0.1; done\n")
+    claude.chmod(0o755)
+    if t._out("new-session", "-d", "-s", "t", "-c", str(tmp_path), "env PS1=ready sh") is None:
+        pytest.skip("tmux does not start here")
+    yield t
+    t._out("kill-server")
+
+
+def test_what_tmux_says_of_each_ending(tmp_path, real_tmux):
+    t = real_tmux
+    start = f"PATH={tmp_path}:$PATH; claude --continue || exit"
+
+    def wait(done):
+        for _ in range(100):
+            rows = t.panes()
+            if rows and done(rows[0]):
+                return rows[0]
+            time.sleep(0.1)
+        raise AssertionError(t.panes())
+
+    def agent(row):
+        return wd._find_process("claude", row["pid"], t.processes())
+    [row] = t.panes()
+    pane = row["id"]
+    assert (row["dead"], row["start"]) == ("0", "") and row["server"].isdigit()
+    t._out("set-option", "-p", "-t", pane, "@start", start)
+    assert t.keep_if_killed(pane) and not t.respawn(pane, tmp_path)  # refused on a live pane
+    t._out("set-option", "-g", "default-shell", "/bin/sh")
+
+    def begin():
+        assert t.type(pane, row["start"]) and t.key(pane, "Enter")
+        return int(agent(wait(agent)))
+    row = wait(lambda r: r["start"])
+    assert row["start"] == start
+    os.kill(begin(), signal.SIGKILL)  # claude alone: `|| exit` passes it on
+    dead = wait(lambda r: r["dead"] == "1")
+    assert (dead["status"], dead["signal"], dead["id"], dead["start"]) == ("137", "", pane, start)
+    assert t.respawn(pane, tmp_path) and wait(lambda r: r["dead"] == "0")["start"] == start
+    begin()
+    os.kill(int(t.panes()[0]["pid"]), signal.SIGKILL)  # the shell too, as with the whole pane
+    dead = wait(lambda r: r["dead"] == "1")
+    assert (dead["status"], dead["signal"]) == ("", "9")
+    assert t.respawn(pane, None)
+    os.kill(begin(), signal.SIGTERM)  # it ends by itself, status 0: the shell stays
+    time.sleep(1)
+    assert t.panes()[0]["dead"] == "0"
 
 
 # --- configuration and notification -----------------------------------------------

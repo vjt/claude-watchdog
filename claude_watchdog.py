@@ -10,13 +10,15 @@ tmux pane, and types `/clear` and then a resume prompt into the pane when
   idle     nothing happened in the transcript for WATCHDOG_IDLE_SEC
   manual   the process got SIGUSR1
 
-Before any clear but a structural refusal it types a warning and waits for
-that turn to end. Once it has typed /clear it fires nothing until a new
-transcript appears, or WATCHDOG_CLEAR_LOST_SEC passes. Optionally it nudges a
-session idle for WATCHDOG_NUDGE_SEC. With WATCHDOG_WATCHD_CHECK it also asks
-watchd's scripts/watchd-check whether the session's watchd plugin is alive, and
-when it is DEAD keeps the evidence and types /reload-plugins. It announces a
-dialog open in the pane, and answers it, or types a restore after an Esc, when
+Before any clear but a structural refusal it types a warning and waits for that
+turn to end. Once it has typed /clear it fires nothing until a new transcript
+appears, or WATCHDOG_CLEAR_LOST_SEC passes. Optionally it nudges a session idle
+for WATCHDOG_NUDGE_SEC. A session whose process was killed it starts again in
+its pane, once, and gives it the resume prompt; one that somebody left it
+leaves alone. With WATCHDOG_WATCHD_CHECK it also asks watchd's
+scripts/watchd-check whether the session's watchd plugin is alive, and when it
+is DEAD keeps the evidence and types /reload-plugins. It announces a dialog
+open in the pane, and answers it, or types a restore after an Esc, when
 `request` asks. Configuration is environment only: see README.md.
 
     claude_watchdog.py           run
@@ -165,6 +167,10 @@ class Session:
             self._end(("aup", f"refusal text {m.group(0)!r}") if m else None)
         else:
             self.state = BUSY if stop in CONTINUES else ENDING
+
+    def cut(self, now: float) -> None:
+        """The process that wrote this is gone, and a turn it had with it."""
+        self.state, self.pending_input, self.last_activity = IDLE, False, now
 
     def _end(self, refused: tuple[str, str] | None = None) -> None:
         self.refused = self.refused or refused
@@ -383,11 +389,13 @@ class PaneView:
         return None
 
 
-PANE_FIELDS = ("id", "window", "index", "cmd", "path", "pid", "role")
+PANE_FIELDS = ("id", "window", "index", "cmd", "path", "pid", "role",
+               "server", "dead", "status", "signal", "start")
 CMD_TIMEOUT = 10  # seconds for a tmux, ps or watchd-check run
 PANE_FORMAT = "\t".join("#{%s}" % f for f in (
     "pane_id", "window_name", "pane_index", "pane_current_command", "pane_current_path", "pane_pid",
-    "@role"))
+    "@role", "pid", "pane_dead", "pane_dead_status", "pane_dead_signal",
+    "@start"))  # last: a command may hold a tab
 
 
 class Tmux:
@@ -406,8 +414,8 @@ class Tmux:
         out = self._out("list-panes", "-a", "-F", PANE_FORMAT)
         if out is None:
             return None
-        return [dict(zip(PANE_FIELDS, line.split("\t")))
-                for line in out.splitlines() if line.count("\t") == len(PANE_FIELDS) - 1]
+        rows = [line.split("\t", len(PANE_FIELDS) - 1) for line in out.splitlines()]
+        return [dict(zip(PANE_FIELDS, row)) for row in rows if len(row) == len(PANE_FIELDS)]
 
     def capture(self, pane: str) -> str | None:
         return self._out("capture-pane", "-p", "-t", pane, "-S", "-30")
@@ -418,9 +426,18 @@ class Tmux:
     def key(self, pane: str, key: str) -> bool:
         return self._out("send-keys", "-t", pane, key) is not None
 
+    def keep_if_killed(self, pane: str) -> bool:
+        """tmux closes a pane whose program ended. From here on this one stays,
+        dead, when the program was killed or failed: closed means on purpose."""
+        return self._out("set-option", "-p", "-t", pane, "remain-on-exit", "failed") is not None
+
+    def respawn(self, pane: str, cwd: Path | None) -> bool:
+        """A new shell in a dead pane: same place, same options. tmux refuses it on a live one."""
+        return self._out("respawn-pane", "-t", pane, *(["-c", str(cwd)] if cwd else [])) is not None
+
     def processes(self) -> list[tuple[str, str, str]]:
         try:
-            out = self._run(["ps", "-A", "-o", "pid=,ppid=,command="], capture_output=True,
+            out = self._run(["ps", "-A", "-ww", "-o", "pid=,ppid=,command="], capture_output=True,
                             text=True, encoding="utf-8", errors="replace", timeout=CMD_TIMEOUT).stdout
         except (OSError, subprocess.TimeoutExpired):
             return []
@@ -441,31 +458,56 @@ def _same_dir(path: str, want: Path | None) -> bool:
         return False
 
 
-def _panes_running(cmd: str, rows: list[dict], procs) -> list[dict]:
-    """Panes whose process tree runs `cmd` as argv[0] or argv[1] (node <cmd>):
-    where tmux reports the command as `node` and no path (FreeBSD)."""
+def _find_process(cmd: str, root: str, procs) -> str | None:
+    """The process nearest to `root` in its tree that runs `cmd` as argv[0] or
+    argv[1] (node <cmd>)."""
     command = {pid: c for pid, _, c in procs}
     kids: dict[str, list[str]] = {}
     for pid, ppid, _ in procs:
         kids.setdefault(ppid, []).append(pid)
+    level = [root]
+    while level:
+        for pid in level:
+            if any(os.path.basename(a) == cmd for a in command.get(pid, "").split()[:2]):
+                return pid
+        level = [kid for pid in level for kid in kids.get(pid, [])]
+    return None
 
-    def runs(pid: str, depth: int = 0) -> bool:
-        argv = command.get(pid, "").split()[:2]
-        if any(os.path.basename(a) == cmd for a in argv):
-            return True
-        return depth < 8 and any(runs(k, depth + 1) for k in kids.get(pid, []))
 
-    return [r for r in rows if r.get("pid") and runs(r["pid"])]
+def _panes_running(cmd: str, rows: list[dict], procs) -> list[dict]:
+    """Panes whose process tree runs `cmd`: where tmux reports the command as
+    `node` and no path (FreeBSD)."""
+    return [r for r in rows if r["pid"] and _find_process(cmd, r["pid"], procs)]
+
+
+def _alive(pid: int | None) -> bool:
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # another user's
+        pass
+    return True
 
 
 def find_pane(cfg: Config, tmux) -> tuple[str | None, str]:
-    """(pane id, "") or (None, why). Never by title: Claude Code renames its
-    pane after the conversation. More than one match is refused, not guessed.
-    A pane id names another pane once the tmux server started again, so it
-    counts only while that pane runs the session."""
+    """(pane id, "") or (None, why)."""
+    row, why = find_row(cfg, tmux)
+    return row and row["id"], why
+
+
+def find_row(cfg: Config, tmux) -> tuple[dict | None, str]:
+    """The session's pane, as list-panes has it, or why not. Never by title:
+    Claude Code renames its pane after the conversation. More than one match is
+    refused, not guessed. A dead pane is none: what ran there is gone. A pane
+    id names another pane once the tmux server started again, so it counts only
+    while that pane runs the session."""
     rows = tmux.panes()
     if rows is None:
         return None, "tmux list-panes failed (no tmux server?)"
+    rows = [r for r in rows if r["dead"] != "1"]
     want = cfg.binding()
     if cfg.pane:
         hits = [r for r in rows if r["id"] == cfg.pane
@@ -482,7 +524,7 @@ def find_pane(cfg: Config, tmux) -> tuple[str | None, str]:
         if not hits:
             hits = _panes_running(cfg.pane_cmd, rows, tmux.processes())
     if len(hits) == 1:
-        return hits[0]["id"], ""
+        return hits[0], ""
     if not hits:
         return None, f"no tmux pane matches {want}"
     ids = " ".join(r["id"] for r in hits)
@@ -497,8 +539,8 @@ DEFAULT_WARN = (
     "messages to relay, partial work, new standing orders, lessons learned. "
     "Write only; do not start anything new.")
 DEFAULT_RESUME = (
-    "Resumed after an automatic /clear ({reason}): re-read your notes or memory files "
-    "and carry on from there.")
+    "Resumed by the watchdog ({reason}): re-read your notes or memory files and carry on "
+    "from there.")
 DEFAULT_NUDGE = (
     "WATCHDOG NUDGE: idle for {idle} s. If work is waiting, pick it up; if there is "
     "genuinely nothing to do, say so in one line and stay idle. This is an automatic "
@@ -667,7 +709,8 @@ class Config:
 
     def binding(self) -> str:
         if self.pane:
-            return f"pane {self.pane}, command {self.pane_cmd!r}" + (f" in {self.session_dir}" if self.session_dir else "")
+            where = f" in {self.session_dir}" if self.session_dir else ""
+            return f"pane {self.pane}, command {self.pane_cmd!r}{where}"
         if self.role:
             return f"pane with @role {self.role!r}"
         if self.window:
@@ -782,11 +825,13 @@ def make_watchd(cfg: Config) -> Watchd | None:
 # --- the watchdog ----------------------------------------------------------
 
 ARMED, WARNED, CLEARING, CLEARED, RESUMING = "armed", "warned", "clearing", "cleared", "resuming"
+AWAY = "away"  # the session's process is gone
+LEFT, KILLED = "left", "killed"  # how it ended
 MANUAL = "SIGUSR1"  # the reason of a clear asked by signal
 # What a restart of the watchdog must not forget, in WATCHDOG_STATE_DIR/state.json
 # with the transcripts it knew: a /clear on its way, a resume prompt it owes.
 STATE = "state.json"
-KEPT = ("phase", "phase_since", "reason", "forced_clear", "turns_at_warn", "tried", "manual")
+KEPT = ("phase", "phase_since", "reason", "forced_clear", "turns_at_warn", "tried", "manual", "agent", "ending")
 # watchd: no incident; DEAD, reload to type; reload typed; gave up, told
 W_WATCH, W_PENDING, W_RELOADED, W_GAVE_UP = "watch", "pending", "reloaded", "gave-up"
 SEND_TRIES = 2      # what did not take is done once more: keys, Enter, a reload
@@ -907,6 +952,8 @@ class Watchdog:
         self._notify = notify or (lambda event, text, extra=None: run_notify(
             cfg.notify_cmd, cfg.label, event, text, self.log, extra))
         self._out = out or (lambda line: print(line, flush=True))
+        self.agent: dict | None = None  # the session's process: its pid, its pane, the pane's tmux server
+        self.ending: str | None = None  # how that process ended, once judged
         self.seen: set[Path] | None = None
         self.session: Session | None = None
         self.phase = ARMED
@@ -993,18 +1040,19 @@ class Watchdog:
         now = self.clock.time()
         self._attempted = False
         self._follow(now)
-        if self.manual and self.phase != ARMED:
-            self.manual = False
-            self.log(f"SIGUSR1 ignored: a /clear is already under way ({self.phase})")
-        state = self.session.current(now) if self.session is not None else None
         if self.session is not None and self.session.good != self.good:
             self.good = self.session.good
             self.tried.clear()
+        self._watch_agent(now)
+        if self.manual and self.phase != ARMED:
+            self.manual = False
+            self.log(f"SIGUSR1 ignored: {self._under_way()}")
+        state = self.session.current(now) if self.session is not None else None
         self._watch_dialog()
         if self.spool is not None and self._serve(state):
             self._save()
             return  # keys went in: the next tick reads what they started
-        if self.session is not None:
+        if self.session is not None and self.phase != AWAY:
             getattr(self, "_" + self.phase)(now, state)
             if self.watchd is not None:
                 self._watchd(now, state)
@@ -1068,6 +1116,12 @@ class Watchdog:
             return False
         self.__dict__.update(kept)
         self.seen = seen
+        if self.agent:  # after a reboot its number may be another program's
+            pid = str(self.agent["pid"])
+            if _find_process(self.cfg.pane_cmd, pid, self.tmux.processes()) != pid:
+                self.agent["pid"] = None
+            else:
+                self.log(f"the session is still process {pid} in pane {self.agent['pane']}")
         self._attach(path, now, history=True)
         if self.phase == CLEARING and files - seen:
             self.phase = CLEARED  # it stopped between the /clear and writing that down
@@ -1104,6 +1158,77 @@ class Watchdog:
             self.log(f"{self.phase} -> {phase}")
         self.phase, self.phase_since = phase, now
         self._said.pop("wait", None)
+
+    # the session's process: gone when it is, not when its pane cannot be read.
+    # tmux says how: a pane whose program was killed or failed stays, dead, and
+    # still has the command that starts the session (its @start option).
+
+    def _watch_agent(self, now: float) -> None:
+        if self.agent and self.phase != AWAY:
+            if _alive(self.agent["pid"]):
+                return
+            self.ending = None
+            self._enter(AWAY, now)
+        row, _ = find_row(self.cfg, self.tmux)
+        if row and self.phase == AWAY and self.ending is None and row["server"] != self.agent["server"]:
+            self.ending, self.reason = KILLED, "its process ended with its tmux server"
+        pid = row and _find_process(self.cfg.pane_cmd, row["pid"], self.tmux.processes())
+        if pid:
+            self.agent = {"pid": int(pid), "pane": row["id"], "server": row["server"]}  # the server's pid
+            kept = self.tmux.keep_if_killed(row["id"])
+            self.log(f"the session is process {pid} in pane {row['id']}"
+                     + ("" if kept else ", which tmux would not keep if it were killed"))
+            if self.phase == AWAY:
+                if self.session is not None:
+                    self.session.cut(now)
+                if "start" in self.tried:
+                    self.tried["start"] = False
+                self._enter(RESUMING if self.ending == KILLED else ARMED, now)
+        elif self.phase == AWAY and self.ending != LEFT:
+            self._gone(now)
+
+    def _gone(self, now: float) -> None:
+        """Ended with status 0, or its pane closed: somebody's wish, told and
+        left alone. Killed or failed: told, and started again where it was,
+        once; whoever starts it, it gets its resume prompt."""
+        c, a = self.cfg, self.agent
+        rows = self.tmux.panes()
+        if rows is None and _alive(int(a["server"])):
+            return  # tmux did not answer: that says nothing of the pane
+        rows = [r for r in rows or [] if r["server"] == a["server"]]
+        row = next((r for r in rows if r["id"] == a["pane"]), None)
+        if rows and (row is None or row["dead"] != "1"):
+            # Not in the look that found it gone: its shell may be about to end too.
+            if self.ending is None and now > self.phase_since:
+                self.ending = LEFT
+                self.notify("left", f"{c.label}: the session ended, "
+                            + ("its pane is a shell now" if row else "its pane was closed")
+                            + ": not starting it again")
+        else:
+            how = ("its tmux server" if row is None else
+                   f"signal {row['signal']}" if row["signal"] else f"exit status {row['status']}")
+            if row and "start" in self.tried:
+                self.ending = KILLED
+                self._stuck("start", f"its process ended again, with {how}, and no turn ended in between: "
+                            "not starting it again")
+            elif row and row["start"]:
+                self.ending, self.reason, self.phase_since = KILLED, f"its process ended with {how}", now
+                self.tried["start"] = False
+                done = (self.tmux.respawn(a["pane"], c.session_dir) and self.tmux.type(a["pane"], row["start"])
+                        and self.tmux.key(a["pane"], "Enter"))
+                self.notify("gone", f"{c.label}: {self.reason}: "
+                            + (f"started again in pane {a['pane']}" if done else "tmux did not start it again"))
+            elif self.ending is None:
+                self.ending, self.reason = KILLED, f"its process ended with {how}"
+                self.notify("gone", f"{c.label}: {self.reason}: "
+                            + (f"pane {a['pane']} has no @start command, start it by hand" if row
+                               else "waiting for the pane to come back"))
+        if self.ending == KILLED and now - self.phase_since >= c.escalate_sec:
+            self.tried.setdefault("start", False)
+            self._stuck("start", f"not back {int(now - self.phase_since)}s after {self.reason}")
+
+    def _under_way(self) -> str:
+        return "the session's process is gone" if self.phase == AWAY else f"a /clear is under way ({self.phase})"
 
     # phases
 
@@ -1209,6 +1334,9 @@ class Watchdog:
             return
         text = fmt(self.cfg.resume_text(), label=self.cfg.label, reason=self.reason)
         if not text or self._type(text, "resume prompt"):
+            if self.ending == KILLED:
+                self.ending = None
+                self.notify("recovered", f"{self.cfg.label}: the session is back ({self.reason})")
             self._enter(ARMED, now)
 
     # watchd: one incident runs from DEAD to any other verdict. Checked once a
@@ -1452,7 +1580,7 @@ class Watchdog:
         """Type the restore under the guards every typed line has; busy is an
         answer, never a wait."""
         if self.phase != ARMED:
-            return _answer(False, f"a /clear is under way ({self.phase})", 2), False
+            return _answer(False, self._under_way(), 2), False
         if state not in (None, IDLE):
             return _answer(False, "a turn is running", 2), False
         pane, view, why = self._look()
@@ -1610,10 +1738,14 @@ def status(cfg: Config, tmux, now: float, watchd: Watchd | None = None) -> list[
         lines.append(f"transcript: {path} ({int(now - mtime)}s since last write)")
         lines.append(f"turn: {s.current(now)}, {s.turns} ended; context {s.ctx} of "
                      f"{cfg.ctx_limit(s.model)} allowed ({s.model or 'model unknown'})")
-    pane, why = find_pane(cfg, tmux)
-    if pane is None:
+    row, why = find_row(cfg, tmux)
+    if row is None:
         lines.append(f"pane: {why}")
     else:
+        pane, pid = row["id"], _find_process(cfg.pane_cmd, row["pid"], tmux.processes())
+        lines.append(f"process: {pid or f'no {cfg.pane_cmd} found in pane {pane}'}; if killed: "
+                     + (f"started again with {row['start']!r}" if row["start"]
+                        else "told, not started again (the pane has no @start)"))
         raw = tmux.capture(pane)
         block = "cannot read it" if raw is None else PaneView.parse(raw).blocker()
         lines.append(f"pane: {pane}, " + (block or "ready (input box empty, not busy, no dialog)"))

@@ -7,6 +7,7 @@ outside. It reads the session's transcript and its tmux pane, and types `/clear`
 prompt into the pane when the session is stuck on a refusal, has read too much context, or has been
 idle too long. It can also nudge an idle session back into a turn, and revive the session's
 [watchd](https://github.com/vjt/claude-watchd) plugin when it dies inside a session that does not.
+A session that is killed it reports, starts again in its pane, and tells to go on.
 It announces a dialog that opens in the pane (a permission prompt, a question, folder trust), and
 answers it, or types a restore after an Esc, when another program asks through `request`: the
 watchdog stays the one thing that types into the pane.
@@ -15,7 +16,7 @@ One Python file, standard library only. One instance per session, configured by 
 
 ## Setup
 
-You need Python 3.9+, tmux, and a Claude Code session running in a tmux pane.
+You need Python 3.9+, tmux (3.3+ to start a killed session again), and a Claude Code session running in a tmux pane.
 
 ```sh
 git clone <this repo> ~/code/claude-watchdog
@@ -96,6 +97,33 @@ well or SIGUSR1 comes.
 transcripts it knew. Once `/clear` went in the resume prompt is owed: it waits for the input box as
 long as it takes, with an `escalate` after `WATCHDOG_ESCALATE_SEC`.
 
+**A session that ends.** The watchdog knows the session's process, not only its screen, and sets
+`remain-on-exit failed` on its pane: tmux then closes a pane whose program ended with status 0, and
+keeps, dead, one whose program was killed or failed. So how it ended is a fact:
+
+| the pane | what happened | what the watchdog does |
+| --- | --- | --- |
+| dead | killed (the OOM killer, a signal), or failed | `gone`; a new shell in the same pane, the line in the pane's `@start` option typed into it, then the resume prompt and `recovered` |
+| a live shell | somebody left it: `/exit`, Ctrl-C or Ctrl-D twice | `left`, nothing else |
+| closed | somebody closed it | `left`, nothing else |
+| gone with the tmux server | the server died, or the host was restarted | `gone`; whoever builds the panes builds them again, then the resume prompt and `recovered` |
+
+`@start` is the line that starts the session, kept on the pane by whoever types it there first, so
+that nobody else has to know it. It ends in `|| exit`, which makes the shell pass a kill on to the
+pane and stay after an `/exit`:
+
+```sh
+start='claude --continue || exit'
+tmux set-option -p -t "$pane" @start "$start"
+tmux send-keys -t "$pane" -l "$start"; tmux send-keys -t "$pane" Enter
+```
+
+It is started again once: if it ends again before a turn has ended, or is not back within
+`WATCHDOG_ESCALATE_SEC`, or its pane has no `@start`, the watchdog sends `stuck` and leaves it to a
+person. Whoever starts it, a session that was killed gets its resume prompt; one that was left does
+not. `status` prints the process and the line it would be started with. A session typed without
+`|| exit` whose process alone is killed leaves a live shell, and looks like an `/exit`.
+
 **Guards.** Before typing anything it captures the pane and types only if it sees Claude Code's
 input box (a `─` border, then `❯` at column 0), the box is empty, the footer does not say
 `esc to interrupt`, there is no spinner (`✽ Verb… (`) above the box, and no dialog (key hints such
@@ -117,8 +145,9 @@ one match is refused rather than guessed.
 
 **Notifications.** `WATCHDOG_NOTIFY_CMD` runs through `sh -c` with the text on stdin and
 `WATCHDOG_EVENT` and `WATCHDOG_LABEL` in its environment. Events: `forced-clear` (a refusal clear),
-`stuck` (a refusal came back before a turn ended since the last clear: the watchdog does not clear
-again, somebody has to look), `escalate` (a clear or a reload blocked for `WATCHDOG_ESCALATE_SEC`: no
+`gone` (the session's process was killed, and what was done about it), `left` (it ended by somebody's
+wish), `stuck` (what the watchdog did once did not help, a clear after a refusal or a new start after
+a kill: it does not do it again, somebody has to look), `escalate` (a clear or a reload blocked for `WATCHDOG_ESCALATE_SEC`: no
 pane, a dialog, no input box), `recovered`, `clear-lost`, `clear-abandoned`, `watchd-dead` (see below), `dialog` and
 `dialog-gone` (see [Dialogs](#dialogs), with `WATCHDOG_DIALOG` in the environment too). Unset, they
 are only logged. Anything that routes on the event belongs in a script of yours:
@@ -261,10 +290,10 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 | `WATCHDOG_FLUSH_MAX` | `180` | seconds to wait for the warning's turn to end; past it, `/clear` goes in once the session is idle |
 | `WATCHDOG_CLEAR_LOST_SEC` | `1800` | a `/clear` with no new transcript after this is lost; also how long a pending clear may wait to be typed |
 | `WATCHDOG_COOLDOWN_SEC` | `60` | quiet time after a clear |
-| `WATCHDOG_ESCALATE_SEC` | `300` | a clear blocked this long sends `escalate` |
+| `WATCHDOG_ESCALATE_SEC` | `300` | a clear blocked this long sends `escalate`; a killed session not back after this, `stuck` |
 | `WATCHDOG_POLL_SEC` | `2` | poll interval |
 | `WATCHDOG_WARN_PROMPT` | asks to write in-flight state to notes, then stop | typed before a clear |
-| `WATCHDOG_RESUME_PROMPT` | asks to re-read notes and carry on | typed after a clear; empty = none |
+| `WATCHDOG_RESUME_PROMPT` | asks to re-read notes and carry on | typed after a clear, and into a session that is back after a kill; empty = none |
 | `WATCHDOG_RESUME_PROMPT_FILE` | | file with the resume prompt, read at each use; wins over the above |
 | `WATCHDOG_NUDGE_PROMPT` | asks to pick up waiting work or say there is none | the nudge |
 | `WATCHDOG_FORCED_CLEAR_MSG` | `{label}: forced /clear ({reason}), ...` | text of the `forced-clear` notification |
