@@ -7,9 +7,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1161,7 +1163,8 @@ def ask(r, req, seconds=2):
 
 def serving(tmp_path, **kw):
     r = Rig(tmp_path, **kw)
-    assert r.wd.serve_requests()
+    assert r.wd.hold()
+    r.wd.serve_requests()
     return r
 
 
@@ -1214,13 +1217,21 @@ def test_nothing_is_typed_without_a_request(tmp_path):
     assert r.sent == [] and not result.exists() and list((r.cfg.state_dir / wd.SPOOL).iterdir()) == []
 
 
-def test_requests_wait_until_served(tmp_path):
-    r = Rig(tmp_path, history=turn())  # not serving: the daemon has not opened the spool
-    assert not wd._locked(r.cfg.state_dir / wd.DAEMON_LOCK)
-    assert r.wd.serve_requests() and wd._locked(r.cfg.state_dir / wd.DAEMON_LOCK)
-    other = wd.Watchdog(r.cfg, clock=r.clock, tmux=r.tmux, out=r.logs.append)
-    assert not other.serve_requests()  # one process serves a state dir
-    assert any("is held" in line for line in r.logs)
+def test_one_watchdog_per_session_whatever_its_label(tmp_path):
+    r = Rig(tmp_path, history=turn(ctx=OVER), label="one")
+    other = wd.Watchdog(replace(r.cfg, label="two", state_dir=tmp_path / "other"), clock=r.clock,
+                        tmux=r.tmux, out=r.logs.append)
+    assert not wd._locked(r.dir)
+    assert r.wd.hold() and wd._locked(r.dir)
+    handler = signal.getsignal(signal.SIGUSR1)
+    try:
+        assert other.run() == 1  # it leaves before it types or serves anything
+    finally:
+        signal.signal(signal.SIGUSR1, handler)
+    assert r.sent == [] and not (tmp_path / "other").exists()
+    assert any("another claude-watchdog watches" in line for line in r.logs)
+    os.close(r.wd._lock)
+    assert other.hold()  # the first one left
 
 
 def test_answer_sends_only_the_digit_and_sees_the_dialog_go(tmp_path):
@@ -1334,7 +1345,8 @@ def instance(tmp_path, monkeypatch):
         while not stop.is_set():
             r.wd.tick()
             time.sleep(0.02)
-    assert r.wd.serve_requests()
+    assert r.wd.hold()
+    r.wd.serve_requests()
     t = threading.Thread(target=serve, daemon=True)
     t.start()
     yield r
@@ -1381,14 +1393,15 @@ def test_request_with_nobody_serving_fails_at_once(tmp_path, monkeypatch, capsys
                                   f"WATCHDOG_STATE_DIR={tmp_path / 'state'}\n")
     start = time.monotonic()
     code, out = cli(capsys, "--instance", "bot", json.dumps(UNSTOP))
-    assert code == 1 and out["why"].startswith("no claude-watchdog serves requests for bot")
+    assert code == 1 and out["why"].startswith("no claude-watchdog runs for bot")
     assert time.monotonic() - start < wd.REQUEST_TIMEOUT
 
 
 def test_request_not_taken_in_time_is_withdrawn(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     r = Rig(tmp_path, history=turn())  # serves, but never polls
-    assert r.wd.serve_requests()
+    assert r.wd.hold()
+    r.wd.serve_requests()
     conf = tmp_path / "home" / ".config" / "claude-watchdog"
     conf.mkdir(parents=True)
     (conf / "bot.env").write_text(f"WATCHDOG_PROJECT_DIR={r.dir}\nWATCHDOG_PANE=%1\n"

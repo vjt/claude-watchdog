@@ -826,12 +826,12 @@ def run_notify(cmd: str | None, label: str, event: str, text: str, log, extra: d
 #                holds a flock on it until it has the answer or gives up
 #   <id>.taken   the same file once the watchdog took it
 #   <id>.result  the answer, {"ok", "why", "exit"}, written whole
-# The watchdog holds a flock on WATCHDOG_STATE_DIR/daemon.lock while it serves
-# the spool: a requester that can take that lock knows nobody will answer. A
-# request whose requester no longer holds its lock is nobody's: not served, and
-# its answer cleared away.
+# The watchdog holds a flock on the session's transcript directory as long as it
+# runs, so a session has one: a requester that can take that lock knows nobody
+# will answer. A request whose requester no longer holds its lock is nobody's:
+# not served, and its answer cleared away.
 
-SPOOL, DAEMON_LOCK = "requests", "daemon.lock"
+SPOOL = "requests"
 REQ, TAKEN, RESULT = ".json", ".taken", ".result"
 REQUEST_KINDS = ("unstop", "answer")
 REQUEST_TIMEOUT = 60.0  # seconds a requester waits for the answer by default
@@ -844,21 +844,27 @@ def _answer(ok: bool, why: str, code: int) -> dict:
     return {"ok": ok, "why": why, "exit": code}
 
 
-def _locked(path: Path) -> bool:
-    """Whether some process holds a flock on path."""
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return False
+def _lock(path: Path) -> int | None:
+    """Take a flock on path (a directory will do): the descriptor that holds
+    it, or None while another process has it."""
+    fd = os.open(path, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        return True
+        os.close(fd)
+        return None
+    return fd
+
+
+def _locked(path: Path) -> bool:
+    """Whether some process holds a flock on path."""
+    try:
+        fd = _lock(path)
     except OSError:
         return False
-    finally:
-        os.close(fd)  # and with it the lock, if this took it
-    return False
+    if fd is not None:
+        os.close(fd)
+    return fd is None
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -888,8 +894,7 @@ class Watchdog:
         self.w_evidence: Path | None = None
         self.dialog: Dialog | None = None   # the dialog on screen, as last announced
         self.spool: Path | None = None      # where requests come in, once served
-        self._lock = None                   # held while this process serves them
-        self._serve_wanted = False
+        self._lock: int | None = None       # held as long as this process watches the session
         self._notify = notify or (lambda event, text, extra=None: run_notify(
             cfg.notify_cmd, cfg.label, event, text, self.log, extra))
         self._out = out or (lambda line: print(line, flush=True))
@@ -946,6 +951,14 @@ class Watchdog:
     def run(self) -> int:
         signal.signal(signal.SIGUSR1, self._sigusr1)
         c = self.cfg
+        try:
+            held = self.hold()
+        except OSError as e:
+            self.log(f"cannot lock {c.project_dir}: {e.strerror or e}")
+            return 1
+        if not held:
+            self.log(f"another claude-watchdog watches {c.project_dir}: two would both type, exiting")
+            return 1
         limit = f"{c.max_ctx_pct:g}%" if c.max_ctx_pct is not None else str(c.max_ctx_tokens)
         self.log(f"watching {c.project_dir}, {c.binding()}; max context {limit}, "
                  f"idle {c.idle_sec}s, nudge {c.nudge_sec}s")
@@ -979,8 +992,6 @@ class Watchdog:
             self.good = self.session.good
             self.tried.clear()
         self._watch_dialog()
-        if self._serve_wanted and self.spool is None:
-            self.serve_requests()
         if self.spool is not None and self._serve(state):
             self._save()
             return  # keys went in: the next tick reads what they started
@@ -1327,31 +1338,28 @@ class Watchdog:
     # requests: `claude_watchdog.py request` drops one into the spool and holds
     # a lock on it while it waits; served on the poll, one that typed per tick.
 
-    def serve_requests(self) -> bool:
-        """Open the spool and hold the lock that tells requesters this process
-        serves it. Until it can, tried again every tick: the lock may be held
-        by a requester looking whether anybody serves, or by a watchdog that
-        is on its way out."""
-        self._serve_wanted = True
+    def hold(self) -> bool:
+        """Be the one watchdog of this session. Whoever starts this process
+        starts it again: the lock may be held by one on its way out, or for an
+        instant by a requester looking whether anybody serves."""
+        try:
+            self.cfg.project_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass  # another user's, not there yet: taking the lock says so
+        self._lock = _lock(self.cfg.project_dir)
+        return self._lock is not None
+
+    def serve_requests(self) -> None:
         if self.cfg.state_dir is None:
-            return False
+            return
         spool = self.cfg.state_dir / SPOOL
         try:
             spool.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(self.cfg.state_dir / DAEMON_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as e:
-            self.note("serve", f"requests: cannot open {spool}: {e}")
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
-            self.note("serve", f"requests: {DAEMON_LOCK} in {self.cfg.state_dir} is held "
-                      "(another claude-watchdog?); trying again every tick")
-            return False
-        self._lock, self.spool = fd, spool
-        self.note("serve", f"requests: served from {spool}")
-        return True
+            self.log(f"requests: cannot open {spool}: {e}")
+            return
+        self.spool = spool
+        self.log(f"requests: served from {spool}")
 
     def _serve(self, state: str | None) -> bool:
         """Answer what waits in the spool. True when keys went into the pane:
@@ -1671,9 +1679,9 @@ def request(argv: list[str], environ=os.environ) -> int:
         return reply(False, f"no instance {name}: {env_file}: {e.strerror or e}", 1)
     except ConfigError as e:
         return reply(False, f"{env_file}: {e}", 1)
-    spool, lock = cfg.state_dir / SPOOL, cfg.state_dir / DAEMON_LOCK
+    spool, lock = cfg.state_dir / SPOOL, cfg.project_dir
     if not _locked(lock):
-        return reply(False, f"no claude-watchdog serves requests for {name} ({lock} is not held)", 1)
+        return reply(False, f"no claude-watchdog runs for {name} ({lock} is not locked)", 1)
     rid = f"{time.time_ns()}-{os.getpid()}"
     path, tmp = spool / (rid + REQ), spool / f".{rid}.tmp"
     taken, result = path.with_suffix(TAKEN), path.with_suffix(RESULT)

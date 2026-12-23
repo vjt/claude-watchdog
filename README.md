@@ -230,9 +230,9 @@ nobody's: not served, and an answer nobody reads is swept away. A request taken 
 then stopped is answered by the next one with an error: it may have run. One request that types
 per poll; the next waits for the next poll, which sees what the first started.
 
-The watchdog holds a `flock` on `WATCHDOG_STATE_DIR/daemon.lock` while it serves the spool, so a
-`request` with nobody to answer it (the watchdog stopped, or older than requests) fails at once
-instead of waiting. A request still waiting when `--timeout` runs out is withdrawn and never runs;
+The watchdog holds a `flock` on the session's transcript directory as long as it runs. A session has
+one watchdog, whatever its label: a second one exits, since both would type. And a `request` with
+nobody to answer it fails at once instead of waiting. A request still waiting when `--timeout` runs out is withdrawn and never runs;
 one already taken may have run, and the answer says which.
 
 ## Configuration
@@ -272,7 +272,7 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 | `WATCHDOG_GRANT_AS` | | see below |
 | `WATCHDOG_WATCHD_CHECK` | | watchd's `scripts/watchd-check`; set, it revives a dead watchd (needs `WATCHDOG_SESSION_DIR`) |
 | `WATCHDOG_WATCHD_DATA` | `~/.claude/plugins/data/watchd-inline` | watchd's data folder (`CLAUDE_PLUGIN_DATA`); an installed plugin's is named after its marketplace |
-| `WATCHDOG_STATE_DIR` | `$XDG_STATE_HOME/claude-watchdog/<label>` | `state.json`, the request spool, `daemon.lock`, and watchd evidence (`~/.local/state` without `XDG_STATE_HOME`) |
+| `WATCHDOG_STATE_DIR` | `$XDG_STATE_HOME/claude-watchdog/<label>` | `state.json`, the request spool, and watchd evidence (`~/.local/state` without `XDG_STATE_HOME`) |
 
 **Another user's session.** The watchdog must run as the tmux server's owner. To watch a session
 that runs as another user, give the watchdog's user read access to that user's transcript
