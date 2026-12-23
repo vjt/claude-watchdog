@@ -292,6 +292,8 @@ class Dialog:
             body.pop()
         if not body:
             return None
+        if top < 0:  # taller than the pane: what starts it, title and all, cannot be read
+            body.insert(0, "(the top of this dialog is off the screen)")
         # Moving the cursor is the same dialog: "❯" becomes a space, columns stay.
         plain = [line.replace(CURSOR, " ") for line in body]
         ident = hashlib.sha256("\n".join(plain).encode("utf-8")).hexdigest()
@@ -1474,6 +1476,9 @@ class Watchdog:
             return
         self.dialog = form
         label = self.cfg.label
+        if old and form and (old.title, old.options) == (form.title, form.options):
+            changed = [line.strip() for line in form.lines if line not in old.lines]
+            self.log(f"the text of the open dialog changed: {changed}")
         if old:
             self.notify("dialog-gone", f"{label}: dialog closed: {old.title}",
                         {"WATCHDOG_DIALOG": json.dumps({"id": old.id})})

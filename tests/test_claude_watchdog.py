@@ -1498,6 +1498,26 @@ def test_dialog_and_dialog_gone_once_per_dialog(tmp_path):
     assert r.sent == []
 
 
+def test_a_dialog_taller_than_the_pane_says_its_top_is_missing(tmp_path):
+    # Its first line on the screen is some line of the command, not a title.
+    d = wd.Dialog.parse(fixture("perm-bash-tall"))
+    assert d.title == "(the top of this dialog is off the screen)"
+    assert d.lines[0] == "│ print('line 32 of a long program')"
+    assert [(o.n, o.label) for o in d.options] == [(1, "No"), (2, "Yes")] and not d.numbered
+
+
+def test_the_log_says_what_changed_in_an_open_dialog(tmp_path):
+    r = Rig(tmp_path, history=turn())
+    screen = fixture("perm-bash")
+    r.pane.screen = screen
+    r.run(4)
+    at = "Do you want to proceed?"
+    assert at in screen
+    r.pane.screen = screen.replace(at, "12s left\n " + at)
+    r.run(4)
+    assert any("the text of the open dialog changed: ['12s left']" in line for line in r.logs)
+
+
 def test_dialog_announced_without_a_transcript_and_during_a_clear(tmp_path):
     r = Rig(tmp_path)
     r.file.unlink()  # Claude Code asks for folder trust before it writes one

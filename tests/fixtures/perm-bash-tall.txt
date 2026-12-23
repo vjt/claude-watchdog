@@ -1,0 +1,50 @@
+ │ print('line 32 of a long program')
+ │ print('line 33 of a long program')
+ │ print('line 34 of a long program')
+ │ print('line 35 of a long program')
+ │ print('line 36 of a long program')
+ │ print('line 37 of a long program')
+ │ print('line 38 of a long program')
+ │ print('line 39 of a long program')
+ │ print('line 40 of a long program')
+ │ print('line 41 of a long program')
+ │ print('line 42 of a long program')
+ │ print('line 43 of a long program')
+ │ print('line 44 of a long program')
+ │ print('line 45 of a long program')
+ │ print('line 46 of a long program')
+ │ print('line 47 of a long program')
+ │ print('line 48 of a long program')
+ │ print('line 49 of a long program')
+ │ print('line 50 of a long program')
+ │ print('line 51 of a long program')
+ │ print('line 52 of a long program')
+ │ print('line 53 of a long program')
+ │ print('line 54 of a long program')
+ │ print('line 55 of a long program')
+ │ print('line 56 of a long program')
+ │ print('line 57 of a long program')
+ │ print('line 58 of a long program')
+ │ print('line 59 of a long program')
+ │ print('line 60 of a long program')
+ │ print('line 61 of a long program')
+ │ print('line 62 of a long program')
+ │ print('line 63 of a long program')
+ │ print('line 64 of a long program')
+ │ print('line 65 of a long program')
+ │ print('line 66 of a long program')
+ │ print('line 67 of a long program')
+ │ print('line 68 of a long program')
+ │ print('line 69 of a long program')
+ │ EOF
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ │ Auto mode can't check actions in this session, so this one
+ │ needs your approval
+
+ Do you want to proceed?
+ ❯ No
+   Yes
+ ↑ 38 more lines
+ tab to amend · esc to cancel
+

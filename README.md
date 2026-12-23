@@ -230,6 +230,11 @@ border:
   `WATCHDOG_DIALOG` = `{"id": "<the same id>"}`. A pane that cannot be found or read for a while
   says nothing: unknown is not gone. The same dialog showing again later is announced again.
 
+  A dialog taller than the pane has lost its first lines, the title with them, and Claude Code keeps
+  no scrollback: its `title` is `(the top of this dialog is off the screen)`, and `lines` is what can
+  be seen. Whoever answers it answers for more than that. When the text of an open dialog changes by
+  itself it is announced again under its new `id`, and the log has the lines that changed.
+
 ## Requests
 
 A program that is not at the keyboard asks the watchdog to type for it, so the watchdog stays the
