@@ -760,7 +760,7 @@ def test_pane_binding():
     b = FakePane("%2", window="bot", cmd="bash", index="1", path="/work/session")
     c = FakePane("%3", window="other", path="/elsewhere")
     t = FakeTmux(a, b, c)
-    assert wd.find_pane(binding(pane="%3"), t) == ("%3", "")
+    assert wd.find_pane(binding(pane="%1"), t) == ("%1", "")
     assert wd.find_pane(binding(window="bot"), t) == ("%1", "")
     assert wd.find_pane(binding(window="bot", pane_cmd="bash", pane_index="1"), t) == ("%2", "")
     assert wd.find_pane(binding(), t) == ("%1", "")  # by cwd
@@ -768,6 +768,17 @@ def test_pane_binding():
     pane, why = wd.find_pane(binding(), t)
     assert pane is None and "refusing to guess" in why
     assert wd.find_pane(binding(pane="%9"), t)[0] is None
+
+
+def test_a_pane_id_must_still_run_the_session():
+    # After the tmux server started again, %0 is another window's pane.
+    t = FakeTmux(FakePane("%0", window="other", path="/elsewhere"), FakePane("%1", cmd="bash"))
+    pane, why = wd.find_pane(binding(pane="%0"), t)
+    assert pane is None and why == "no tmux pane matches pane %0, command 'claude' in /work/session"
+    assert wd.find_pane(binding(pane="%1"), t)[0] is None  # its shell, claude gone
+    t.list = [FakePane("%0", cmd="node", path="", pid="10")]  # no path, and claude seen as node
+    t.procs = [("10", "1", "-sh"), ("11", "10", "node /usr/local/bin/claude")]
+    assert wd.find_pane(binding(pane="%0"), t) == ("%0", "")
 
 
 def test_pane_binding_by_role_option():

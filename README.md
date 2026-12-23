@@ -105,7 +105,9 @@ separately; it checks before Enter that the box holds the text and nothing else,
 starts to type in that second is not sent with it, and after it that the box let go. Newlines in a
 prompt are typed as spaces.
 
-**The pane**, in this order of configuration: `WATCHDOG_PANE` (a pane id like `%3`), or
+**The pane**, in this order of configuration: `WATCHDOG_PANE` (a pane id like `%3`, while it runs
+`WATCHDOG_PANE_CMD` in `WATCHDOG_SESSION_DIR`: after the tmux server starts again the id is another
+pane's), or
 `WATCHDOG_PANE_ROLE` (the pane whose tmux user option `@role` has that value: `tmux set -p -t %3
 @role orch`; it follows the pane through `break-pane` and `join-pane`), or `WATCHDOG_WINDOW` (a window name in any tmux session) whose pane runs `WATCHDOG_PANE_CMD`
 (optionally `WATCHDOG_PANE_INDEX`), or the pane running `WATCHDOG_PANE_CMD` in

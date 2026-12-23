@@ -460,13 +460,18 @@ def _panes_running(cmd: str, rows: list[dict], procs) -> list[dict]:
 
 def find_pane(cfg: Config, tmux) -> tuple[str | None, str]:
     """(pane id, "") or (None, why). Never by title: Claude Code renames its
-    pane after the conversation. More than one match is refused, not guessed."""
+    pane after the conversation. More than one match is refused, not guessed.
+    A pane id names another pane once the tmux server started again, so it
+    counts only while that pane runs the session."""
     rows = tmux.panes()
     if rows is None:
         return None, "tmux list-panes failed (no tmux server?)"
     want = cfg.binding()
     if cfg.pane:
-        hits = [r for r in rows if r["id"] == cfg.pane]
+        hits = [r for r in rows if r["id"] == cfg.pane
+                and (not cfg.session_dir or not r["path"] or _same_dir(r["path"], cfg.session_dir))]
+        if hits and hits[0]["cmd"] != cfg.pane_cmd:
+            hits = _panes_running(cfg.pane_cmd, hits, tmux.processes())
     elif cfg.role:
         hits = [r for r in rows if r["role"] == cfg.role]
     elif cfg.window:
@@ -662,7 +667,7 @@ class Config:
 
     def binding(self) -> str:
         if self.pane:
-            return f"pane {self.pane}"
+            return f"pane {self.pane}, command {self.pane_cmd!r}" + (f" in {self.session_dir}" if self.session_dir else "")
         if self.role:
             return f"pane with @role {self.role!r}"
         if self.window:
