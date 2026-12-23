@@ -300,8 +300,8 @@ class FakeTmux:
             if self.on_dialog_key:
                 self.on_dialog_key(p, key)
             return True
-        if key == "C-u":
-            p.typed = ""
+        if key == "C-u":  # one row of the box, measured on 2.1.357
+            p.typed = p.typed[:(len(p.typed) - 1) // 71 * 71] if p.typed else ""
         elif key == "Enter" and p.typed:
             text, p.typed = p.typed, ""
             self.submitted.append(text)
@@ -696,6 +696,49 @@ def test_lost_keys_are_typed_again(tmp_path):
     r.pane.swallow = 1
     r.run(30, [(1, lambda: r.write(turn(ctx=OVER)))])
     assert is_warning(r.sent[0]) and r.sent[0].count("WATCHDOG NOTICE") == 1
+
+
+def test_what_somebody_types_meanwhile_is_not_submitted(tmp_path):
+    r = Rig(tmp_path, history=turn(ctx=OVER))
+    typed = r.tmux.type
+
+    def and_somebody_types(pane, text):  # between the look and the Enter
+        r.tmux.type = typed
+        return typed(pane, text) and typed(pane, " and also the logs")
+    r.run(10)
+    assert is_warning(r.sent[0]) and r.clears() == ["/clear"]  # an undisturbed one
+    r.write(turn(ctx=OVER))
+    r.wd.last_clear = float("-inf")
+    r.tmux.type = and_somebody_types
+    sent = len(r.sent)
+    r.run(60)
+    assert len(r.sent) == sent and r.pane.typed.endswith(" and also the logs")  # theirs to sort out
+    r.pane.typed = ""
+    r.run(20)
+    assert is_warning(r.sent[sent]) and r.sent[sent + 1] == "/clear"
+
+
+def test_a_line_that_enter_does_not_send_is_taken_out_whole(tmp_path):
+    r = Rig(tmp_path, history=turn(ctx=OVER), warn_prompt="write your notes " * 20)
+    key, enters = r.tmux.key, []
+
+    def deaf(pane, k):
+        if k != "Enter":
+            return key(pane, k)
+        enters.append(k)
+        return True
+    r.tmux.key = deaf
+    r.run(4)
+    assert enters and r.pane.typed == ""  # left there, it reads as somebody typing, for ever
+    r.tmux.key = key
+    r.run(20)
+    assert r.sent[0].startswith("write your notes") and r.clears() == ["/clear"]
+
+
+def test_a_prompt_is_recognised_as_the_input_box_shows_it():
+    # Accents come back composed, invisible characters do not come back.
+    assert wd._squash("perche\u0301 no\u200b") == wd._squash("perch\u00e9\nno")
+    assert wd._squash("/clear") != wd._squash("/clear and")
 
 
 def test_newlines_are_typed_as_spaces(tmp_path):

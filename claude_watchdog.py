@@ -37,6 +37,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -790,7 +791,10 @@ LOG_DEDUP_SEC = 60
 
 
 def _squash(s: str) -> str:
-    return re.sub(r"\s+", "", s)
+    """What is left of a text once the input box has wrapped it: it also
+    composes accents and drops invisible characters."""
+    return "".join(c for c in unicodedata.normalize("NFC", s)
+                   if not c.isspace() and unicodedata.category(c) != "Cf")
 
 
 def _newest(paths) -> Path | None:
@@ -1536,34 +1540,41 @@ class Watchdog:
         return False
 
     def _send(self, pane: str, text: str, what: str) -> str | None:
-        """Type, see it in the input box, then Enter, then see the box let go.
-        Text and Enter never go in one send-keys: that leaves the line
-        unsubmitted. A newline would submit early, so newlines become spaces.
-        None once it went in, else why not (logged too)."""
+        """Type, see it in the input box and nothing else with it, then Enter,
+        then see the box let go. Text and Enter never go in one send-keys: that
+        leaves the line unsubmitted. A newline would submit early, so newlines
+        become spaces. None once it went in, else why not (logged too)."""
         def fail(why: str) -> str:
             self.log(f"{what}: {why}")
             return why
 
         text = " ".join(text.split())
-        needle = _squash(text)[:40]
+
+        def there(v: PaneView) -> bool:
+            return _squash(v.typed) == _squash(text)
         for _ in range(SEND_TRIES):
             if not self.tmux.type(pane, text):
                 return fail(f"tmux send-keys failed on {pane}")
-            view = self._settle(pane, lambda v: needle in _squash(v.typed))
-            if needle in _squash(view.typed):
+            view = self._settle(pane, there)
+            if there(view):
                 break
-            if view.typed:
+            if view.typed:  # somebody started typing just now, and sees both
                 return fail("the input box holds something else, not submitting")
             self.log(f"{what}: the keys never showed in the input box, typing again")
         else:
             return f"the keys never showed in the input box of {pane}"
         for _ in range(SEND_TRIES):
             self.tmux.key(pane, "Enter")
-            view = self._settle(pane, lambda v: needle not in _squash(v.typed))
-            if needle not in _squash(view.typed):
+            view = self._settle(pane, lambda v: not there(v))
+            if not there(view):
                 self.log(f"{what}: typed into {pane}")
                 return None
-        self.tmux.key(pane, "C-u")  # or the next look reads it as someone typing
+        while view.typed:  # or the next look reads it as someone typing; C-u takes one row
+            before = view.typed
+            self.tmux.key(pane, "C-u")
+            view = self._settle(pane, lambda v: v.typed != before)
+            if view.typed == before:
+                return fail("still in the input box after Enter")
         return fail("still in the input box after Enter, taken back out")
 
     def _settle(self, pane: str, done) -> PaneView:

@@ -101,8 +101,9 @@ input box (a `─` border, then `❯` at column 0), the box is empty, the footer
 `esc to interrupt`, there is no spinner (`✽ Verb… (`) above the box, and no dialog (key hints such
 as `enter to confirm`, `esc to cancel`, `↑/↓ to navigate`, in either case, or a `1. Yes` option).
 Text and Enter are sent
-separately; it checks that the text reached the box before Enter and that the box let go of it
-after. Newlines in a prompt are typed as spaces.
+separately; it checks before Enter that the box holds the text and nothing else, so what somebody
+starts to type in that second is not sent with it, and after it that the box let go. Newlines in a
+prompt are typed as spaces.
 
 **The pane**, in this order of configuration: `WATCHDOG_PANE` (a pane id like `%3`), or
 `WATCHDOG_PANE_ROLE` (the pane whose tmux user option `@role` has that value: `tmux set -p -t %3
@@ -286,6 +287,8 @@ transcript `0600`, which masks the inherited ACL, and the watchdog raises the ma
   watchdog follows it. One session per directory.
 - The pane reading follows what Claude Code renders today; `status` shows what it reads. The
   dialog formats were measured on Claude Code 2.1.346 (`tests/fixtures/`).
+- A prompt of more than 800 characters does not go in: Claude Code shows it as `[Pasted text #1]`,
+  and the watchdog sends only what it can read back. Put the text in a file and name the file.
 - A multi-select question toggles its options by digit, but its `Next` has no number: that step
   needs the keyboard.
 - Claude Code does not write the context window into the transcript: for a `%` limit, set
