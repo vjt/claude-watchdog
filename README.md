@@ -82,7 +82,8 @@ a `/clear` typed then waits in Claude Code's queue until the turn ends.
 
 **Sequence.** The warning is typed, and the watchdog waits for the turn it starts to end (up to
 `WATCHDOG_FLUSH_MAX`, in case it never starts), then for the session to be idle, then types
-`/clear`. When the new transcript appears it types the resume prompt.
+`/clear`. If another turn ran in the meantime (a message that was waiting), the notes are older than
+the work: the triggers are looked at again, and a clear that still stands gets a new warning. When the new transcript appears it types the resume prompt.
 
 **Latch.** After typing `/clear` nothing fires until a new transcript appears, whatever the old one
 still says. If none appears in `WATCHDOG_CLEAR_LOST_SEC`, the clear counts as lost and the triggers

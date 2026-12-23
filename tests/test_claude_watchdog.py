@@ -430,6 +430,19 @@ def test_over_budget_mid_turn_waits_for_the_turn_to_end(tmp_path):
     assert len(r.sent) >= 1 and is_warning(r.sent[0])
 
 
+@pytest.mark.parametrize("manual", [False, True])
+def test_a_turn_after_the_notes_gets_another_warning(tmp_path, manual):
+    r = Rig(tmp_path, history=turn(ctx=1000 if manual else OVER))
+    queued = [prompt("a message that came meanwhile")]
+    r.on_prompt = lambda text: r.write(turn(), *([queued.pop()] if queued else []))
+    if manual:
+        r.wd._sigusr1(None, None)
+    r.run(600)  # the message's turn is long
+    assert len(r.sent) == 1 and is_warning(r.sent[0])
+    r.run(60, [(1, lambda: r.write(reply("end_turn", ctx=1000 if manual else OVER), turn_end()))])
+    assert is_warning(r.sent[1]) and r.sent[2] == "/clear" and r.sent[3].startswith("Resumed")
+
+
 def test_warning_that_starts_no_turn_clears_after_flush_max(tmp_path):
     r = Rig(tmp_path, flush_max=100)
     r.on_prompt = lambda text: None

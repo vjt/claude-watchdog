@@ -776,6 +776,7 @@ def make_watchd(cfg: Config) -> Watchd | None:
 # --- the watchdog ----------------------------------------------------------
 
 ARMED, WARNED, CLEARING, CLEARED, RESUMING = "armed", "warned", "clearing", "cleared", "resuming"
+MANUAL = "SIGUSR1"  # the reason of a clear asked by signal
 # watchd: no incident; DEAD, reload to type; reload typed; gave up, told
 W_WATCH, W_PENDING, W_RELOADED, W_GAVE_UP = "watch", "pending", "reloaded", "gave-up"
 SEND_TRIES = 2      # what did not take is done once more: keys, Enter, a reload
@@ -903,7 +904,7 @@ class Watchdog:
         self.manual = False
         self.last_clear = float("-inf")
         self.last_nudge = float("-inf")
-        self.turns_at_warn = 0
+        self.turns_at_warn: int | None = 0  # None: the pending clear gave no warning
         self.blocked_since: float | None = None
         self.alerted = False
         self._attempted = False
@@ -1049,7 +1050,7 @@ class Watchdog:
         if state != IDLE:  # nothing is ever typed into a turn in flight
             return
         if self.manual:
-            reason, warn, forced = "SIGUSR1", True, False
+            reason, warn, forced = MANUAL, True, False
         elif now - self.last_clear < c.cooldown_sec:
             return
         elif s.refused and "clear" in self.tried:
@@ -1071,12 +1072,13 @@ class Watchdog:
             return
         self.reason, self.forced_clear = reason, forced
         if not warn:
+            self.turns_at_warn = None
             self.log(f"{reason}: clearing")
             self._enter(CLEARING, now)
             self._clearing(now, state)
             return
-        self.turns_at_warn = s.turns
         if self._type(fmt(c.warn_prompt, label=c.label, reason=reason), f"warning ({reason})"):
+            self.turns_at_warn = s.turns
             self.manual = False
             self._enter(WARNED, now)
 
@@ -1116,6 +1118,11 @@ class Watchdog:
             # A /clear typed now would wait in Claude Code's queue until the
             # turn ends, while the turn keeps writing the old transcript.
             self.note("wait", "waiting for the turn to end before /clear")
+            return
+        if self.turns_at_warn is not None and self.session.turns > self.turns_at_warn + 1:
+            self.log("another turn ran after the warning's: its notes are old, starting over")
+            self.manual = self.reason == MANUAL
+            self._enter(ARMED, now)
             return
         if not self._type("/clear", f"/clear ({self.reason})"):
             return
