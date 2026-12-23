@@ -92,6 +92,10 @@ ignored. A refusal clears once: if the session is refused again before any turn 
 `/clear` would end the same way, so the watchdog sends `stuck` and types nothing until a turn ends
 well or SIGUSR1 comes.
 
+**A restart of the watchdog** goes on from `WATCHDOG_STATE_DIR/state.json`: the step it was at, and the
+transcripts it knew. Once `/clear` went in the resume prompt is owed: it waits for the input box as
+long as it takes, with an `escalate` after `WATCHDOG_ESCALATE_SEC`.
+
 **Guards.** Before typing anything it captures the pane and types only if it sees Claude Code's
 input box (a `─` border, then `❯` at column 0), the box is empty, the footer does not say
 `esc to interrupt`, there is no spinner (`✽ Verb… (`) above the box, and no dialog (key hints such
@@ -268,7 +272,7 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 | `WATCHDOG_GRANT_AS` | | see below |
 | `WATCHDOG_WATCHD_CHECK` | | watchd's `scripts/watchd-check`; set, it revives a dead watchd (needs `WATCHDOG_SESSION_DIR`) |
 | `WATCHDOG_WATCHD_DATA` | `~/.claude/plugins/data/watchd-inline` | watchd's data folder (`CLAUDE_PLUGIN_DATA`); an installed plugin's is named after its marketplace |
-| `WATCHDOG_STATE_DIR` | `$XDG_STATE_HOME/claude-watchdog/<label>` | the request spool, `daemon.lock`, and watchd evidence (`~/.local/state` without `XDG_STATE_HOME`) |
+| `WATCHDOG_STATE_DIR` | `$XDG_STATE_HOME/claude-watchdog/<label>` | `state.json`, the request spool, `daemon.lock`, and watchd evidence (`~/.local/state` without `XDG_STATE_HOME`) |
 
 **Another user's session.** The watchdog must run as the tmux server's owner. To watch a session
 that runs as another user, give the watchdog's user read access to that user's transcript

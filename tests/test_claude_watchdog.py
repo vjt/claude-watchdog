@@ -341,9 +341,14 @@ class Rig:
         self.on_reload = lambda: None
         cfg.setdefault("state_dir", tmp_path / "wstate")
         self.cfg = wd.Config(session_dir=Path("/work/session"), project_dir=self.dir, **cfg)
-        self.wd = wd.Watchdog(self.cfg, clock=self.clock, tmux=self.tmux, out=self.logs.append,
-                              notify=self._noted, watchd=watchd)
+        self.watchd = watchd
+        self.restart()
         self.start = self.clock.now
+
+    def restart(self):
+        """A new watchdog process: what is not on disk is forgotten."""
+        self.wd = wd.Watchdog(self.cfg, clock=self.clock, tmux=self.tmux, out=self.logs.append,
+                              notify=self._noted, watchd=self.watchd)
 
     def _noted(self, event, text, extra=None):
         self.notes.append((event, text))
@@ -573,6 +578,69 @@ def test_clear_never_seen_fires_again_after_clear_lost_sec(tmp_path):
     r.run(lost + 120, steps)
     assert len(times) == 2 and times[1] - times[0] >= lost
     assert "clear-lost" in [e for e, _ in r.notes]
+
+
+def test_the_resume_prompt_is_owed_until_it_goes_in(tmp_path):
+    r = Rig(tmp_path, history=turn(ctx=OVER), escalate_sec=300)
+    submitted = r.tmux.on_submit
+
+    def draft_left_after_the_clear(text):
+        submitted(text)
+        if text == "/clear":
+            r.pane.typed = "half a sente"
+    r.tmux.on_submit = draft_left_after_the_clear
+    r.run(3600)
+    assert r.sent[-1] == "/clear" and r.wd.phase == wd.RESUMING
+    assert [e for e, _ in r.notes] == ["escalate"] and "someone is typing" in r.notes[0][1]
+    r.pane.typed = ""
+    r.run(10)
+    assert r.sent[-1].startswith("Resumed after") and [e for e, _ in r.notes] == ["escalate", "recovered"]
+
+
+@pytest.mark.parametrize("stopped", ["before the new transcript", "after it", "before writing down the /clear"])
+def test_a_restart_does_not_forget_the_resume_prompt(tmp_path, stopped):
+    r = Rig(tmp_path, history=turn(ctx=OVER))
+    land = r.tmux.on_submit
+    r.tmux.on_submit = lambda text: None if text == "/clear" else land(text)
+    while r.clears() == []:
+        if stopped == "before writing down the /clear":
+            r.wd._save = lambda: None if r.wd.phase == wd.CLEARED else wd.Watchdog._save(r.wd)
+        r.run(2)
+    if stopped == "after it":
+        r.pane.typed = "x"  # it saw the new session, and could not type yet
+        land("/clear")
+        r.run(2)
+        r.pane.typed = ""
+        assert r.wd.phase == wd.RESUMING
+        r.restart()
+    else:
+        r.restart()
+        land("/clear")
+    r.run(10)
+    assert r.clears() == ["/clear"] and r.sent[-1].startswith("Resumed after an automatic /clear (context 350000")
+    r.restart()  # nothing owed any more
+    r.run(100)
+    assert len(r.sent) == 3 and r.wd.phase == wd.ARMED
+
+
+def test_a_restart_does_not_clear_a_stuck_session_again(tmp_path):
+    r = Rig(tmp_path, history=prompt() + reply("refusal", text=""))
+    r.on_prompt = lambda text: r.write(prompt(text) + reply("refusal", text=""))
+    r.run(200)
+    assert [e for e, _ in r.notes] == ["forced-clear", "stuck"]
+    r.restart()
+    r.run(200)
+    assert r.clears() == ["/clear"] and len(r.notes) == 2
+
+
+def test_an_unreadable_state_file_is_a_first_start(tmp_path):
+    r = Rig(tmp_path, history=turn())
+    r.cfg.state_dir.mkdir()
+    for text in ("", "{}", "[1]", '{"transcript": "gone.jsonl", "seen": []}'):
+        (r.cfg.state_dir / wd.STATE).write_text(text)
+        r.restart()
+        r.run(4)
+        assert r.wd.phase == wd.ARMED and r.wd.session.turns == 1 and r.sent == []
 
 
 def test_someone_else_clears_first(tmp_path):

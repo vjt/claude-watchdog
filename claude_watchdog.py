@@ -777,12 +777,15 @@ def make_watchd(cfg: Config) -> Watchd | None:
 
 ARMED, WARNED, CLEARING, CLEARED, RESUMING = "armed", "warned", "clearing", "cleared", "resuming"
 MANUAL = "SIGUSR1"  # the reason of a clear asked by signal
+# What a restart of the watchdog must not forget, in WATCHDOG_STATE_DIR/state.json
+# with the transcripts it knew: a /clear on its way, a resume prompt it owes.
+STATE = "state.json"
+KEPT = ("phase", "phase_since", "reason", "forced_clear", "turns_at_warn", "tried", "manual")
 # watchd: no incident; DEAD, reload to type; reload typed; gave up, told
 W_WATCH, W_PENDING, W_RELOADED, W_GAVE_UP = "watch", "pending", "reloaded", "gave-up"
 SEND_TRIES = 2      # what did not take is done once more: keys, Enter, a reload
 VERIFY_TRIES = 4    # captures, VERIFY_GAP apart, before deciding keys did not land
 VERIFY_GAP = 1.0
-RESUME_MAX = 300    # seconds to get the resume prompt typed into the new session
 LOG_DEDUP_SEC = 60
 
 
@@ -908,6 +911,7 @@ class Watchdog:
         self.blocked_since: float | None = None
         self.alerted = False
         self._attempted = False
+        self._saved = ""
         self._said: dict[str, str | None] = {}
         self._log = {"msg": "", "ts": 0.0, "repeat": 0}
 
@@ -978,6 +982,7 @@ class Watchdog:
         if self._serve_wanted and self.spool is None:
             self.serve_requests()
         if self.spool is not None and self._serve(state):
+            self._save()
             return  # keys went in: the next tick reads what they started
         if self.session is not None:
             getattr(self, "_" + self.phase)(now, state)
@@ -985,6 +990,7 @@ class Watchdog:
                 self._watchd(now, state)
         if not self._attempted:
             self.blocked_since = None
+        self._save()
 
     def _follow(self, now: float) -> None:
         d = self.cfg.project_dir
@@ -992,13 +998,13 @@ class Watchdog:
             files = set(d.glob("*.jsonl")) if d.is_dir() else set()
         except OSError:
             files = set()
-        if self.seen is None:
+        if self.seen is None and not self._restore(files, now):
             self.seen = files
             if files:
                 self._attach(_newest(files), now, history=True)
             else:
                 self.log(f"no transcript in {d} yet")
-        elif files - self.seen:
+        if files - self.seen:
             # Only a transcript that did not exist before is a new session:
             # Claude Code writes to finished ones again, hours later, and
             # following the newest mtime would replay their history.
@@ -1012,6 +1018,42 @@ class Watchdog:
             self.session.feed(rec, now, self.cfg.refusal_re)
         refused = self.session.refused
         self.note("refusal", refused and f"refusal: {refused[1]}")
+
+    def _save(self) -> None:
+        if self.session is None or self.cfg.state_dir is None:
+            return
+        state = {k: getattr(self, k) for k in KEPT}
+        state.update(transcript=self.session.path.name, seen=sorted(p.name for p in self.seen))
+        text = json.dumps(state)
+        if text != self._saved:
+            try:
+                self.cfg.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                _write_atomic(self.cfg.state_dir / STATE, text)
+            except OSError as e:
+                self.note("save", f"cannot write {STATE}: {e}")
+                return
+            self._saved = text
+
+    def _restore(self, files: set[Path], now: float) -> bool:
+        """Go on from where the previous process stopped. False when it left
+        nothing, or the transcript it followed is gone."""
+        d = self.cfg.project_dir
+        try:
+            state = json.loads((self.cfg.state_dir / STATE).read_text(encoding="utf-8"))
+            path, seen = d / state["transcript"], {d / name for name in state["seen"]}
+            kept = {k: state[k] for k in KEPT}
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if path not in files:
+            return False
+        self.__dict__.update(kept)
+        self.seen = seen
+        self._attach(path, now, history=True)
+        if self.phase == CLEARING and files - seen:
+            self.phase = CLEARED  # it stopped between the /clear and writing that down
+        if self.phase != ARMED:
+            self.log(f"going on from {self.phase} ({self.reason})")
+        return True
 
     def _attach(self, path: Path, now: float, history: bool) -> None:
         if self.cfg.grant_as:
@@ -1124,6 +1166,7 @@ class Watchdog:
             self.manual = self.reason == MANUAL
             self._enter(ARMED, now)
             return
+        self._save()  # stopped right after the Enter it has to know that it owes a resume prompt
         if not self._type("/clear", f"/clear ({self.reason})"):
             return
         self.last_clear = now
@@ -1141,10 +1184,7 @@ class Watchdog:
             self._enter(ARMED, now)
 
     def _resuming(self, now: float, state: str) -> None:
-        if now - self.phase_since >= RESUME_MAX:
-            self.log(f"gave up typing the resume prompt after {RESUME_MAX}s")
-            self._enter(ARMED, now)
-            return
+        # An empty session that was told nothing: owed until it goes in.
         if state != IDLE:
             return
         text = fmt(self.cfg.resume_text(), label=self.cfg.label, reason=self.reason)
@@ -1463,8 +1503,11 @@ class Watchdog:
             return self._blocked(what, f"cannot read pane {pane}", escalate)
         view = PaneView.parse(raw)
         block = view.blocker()
-        if block:  # someone at the keyboard can see it: no escalation for typing
-            return self._blocked(what, f"pane {pane}: {block}", escalate and not view.typed)
+        if block:
+            # Someone at the keyboard can see it: no escalation for typing. A
+            # session that waits for its resume prompt does not show it.
+            return self._blocked(what, f"pane {pane}: {block}",
+                                 escalate and (not view.typed or self.phase == RESUMING))
         self.note("block", None)
         if self.alerted:
             self.alerted = False
