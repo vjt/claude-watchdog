@@ -40,7 +40,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 # --- transcript ------------------------------------------------------------
@@ -77,6 +77,11 @@ def _text(content) -> str:
     return ""
 
 
+def _blocks(msg: dict) -> list[dict]:
+    content = msg.get("content")
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
 class Session:
     """What one transcript says: where the turn is, how much context the last
     reply read, which model answered, how many turns have ended, how many of
@@ -99,6 +104,10 @@ class Session:
         # Code's own count: each one's end starts a turn. A shell is not counted,
         # there or here: a server or a tail never ends.
         self.pending = 0
+        # The command of the last call, if auto mode blocked it: the one Claude Code
+        # asks about once the turn ends.
+        self.blocked: str | None = None
+        self.call: tuple[str, str | None] = ("", None)  # the last call: its id and its command
         self.last_activity = now
 
     def read(self) -> list[dict]:
@@ -136,6 +145,10 @@ class Session:
             # model is about to run. The gap between a tool_result and the
             # next assistant record is a turn in flight too.
             self.pending_input = False
+            decision = rec.get("permissionDecision") or {}
+            if (decision.get("decision"), decision.get("reasonType")) == ("reject", "classifier") \
+                    and self.call[0] in (b.get("tool_use_id") for b in _blocks(msg)):
+                self.blocked = self.call[1]
             if self.state == IDLE:  # a new turn: its own end says whether the refusal stands
                 self.refused = None
             if "[Request interrupted by user" in _text(msg.get("content")):
@@ -165,6 +178,9 @@ class Session:
             ctx = sum(usage.get(k) or 0 for k in CTX_KEYS)
             if ctx:
                 self.ctx = ctx
+        for block in _blocks(msg):
+            if block.get("type") == "tool_use":
+                self.call, self.blocked = (block.get("id"), (block.get("input") or {}).get("command")), None
         stop = msg.get("stop_reason")
         if stop == "refusal":
             self._end(("refusal", "stop_reason=refusal"))
@@ -273,6 +289,10 @@ NO_TOP = "(the top of this dialog is off the screen)"
 CHORD = r"(?:ctrl|alt)\+\S"
 KEY_HINT = re.compile(rf"({CHORD}(?: (?:{CHORD}|\S)(?= ))*) (\S.*)")
 ASKED = "auto mode asks about a command it blocked"
+# Nobody may say yes to a command they cannot read whole. Claude Code shows it whole or draws no
+# card (2.1.358); should it ever cut one, with "…" or at the top of the screen, a no is all there is.
+DENY = re.compile(r"deny\b", re.IGNORECASE)
+NOT_WHOLE = "(this is not the whole command: to allow it, read it in the terminal)"
 
 
 def _digest(text: str) -> str:
@@ -304,6 +324,7 @@ class Dialog:
     options: list[Option] = field(default_factory=list)
     numbered: bool = False
     cursor: int | None = None  # the n of the option under "❯"
+    cut: int | None = None  # on a card that does not show the whole command: where in lines it starts
 
     @classmethod
     def parse(cls, text: str) -> Dialog | None:
@@ -354,7 +375,26 @@ class Dialog:
             top -= 1
         lines = [line[2:] for line in above[top:foot]]
         title = above[top - 1][2:] if top and above[top - 1].startswith("╭ ") else NO_TOP
-        return cls(id=_digest("\n".join([title, *lines, above[foot]])), title=title, lines=lines, options=options)
+        # The command: from the first row with a "│" of its own, or else the last one that is no hint.
+        start = next((i for i, line in enumerate(lines) if line.startswith("│")), None)
+        if start is None:
+            start = max((i for i, line in enumerate(lines) if not re.match(CHORD, line)), default=0)
+        whole = title != NO_TOP and "…" not in "".join(lines[start:])
+        return cls(id=_digest("\n".join([title, *lines, above[foot]])), title=title, lines=lines, options=options,
+                   cut=None if whole else start)
+
+    def offered(self, blocked: str | None) -> Dialog:
+        """This dialog as somebody may answer it. A command cut on the screen is put back whole
+        from `blocked`, the call auto mode blocked, if what shows is that one with parts left out."""
+        if self.cut is None:
+            return self
+        head, rows = self.lines[:self.cut], [row.removeprefix("│") for row in self.lines[self.cut:]]
+        if self.title == NO_TOP:
+            rows.insert(0, "…")
+        parts = [re.escape(_squash(part)) for part in "".join(rows).split("…")]
+        if blocked and any(parts) and re.fullmatch(".*".join(parts), _squash(blocked), re.DOTALL):
+            return replace(self, lines=head + [f"│ {line}" for line in blocked.split("\n")])
+        return replace(self, lines=[*self.lines, NOT_WHOLE], options=[o for o in self.options if DENY.match(o.label)])
 
     @staticmethod
     def _options(body: list[str]) -> tuple[list[Option], bool, int | None]:
@@ -1530,9 +1570,9 @@ class Watchdog:
         raw = self.tmux.capture(pane) if pane else None
         if raw is None:
             return
-        form = PaneView.parse(raw).form
+        form = self._offered(PaneView.parse(raw))
         old = self.dialog
-        if (form.id if form else None) == (old.id if old else None):
+        if (form and (form.id, form.options)) == (old and (old.id, old.options)):
             return
         self.dialog = form
         label = self.cfg.label
@@ -1545,6 +1585,9 @@ class Watchdog:
         if form:
             self.notify("dialog", f"{label}: dialog open in pane {pane}: {form.summary()}",
                         {"WATCHDOG_DIALOG": json.dumps(form.as_dict(), ensure_ascii=False)})
+
+    def _offered(self, view: PaneView) -> Dialog | None:
+        return view.form and view.form.offered(self.session and self.session.blocked)
 
     # requests: `claude_watchdog.py request` drops one into the spool and holds
     # a lock on it while it waits; served on the poll, one that typed per tick.
@@ -1673,7 +1716,7 @@ class Watchdog:
         pane, view, why = self._look()
         if view is None:
             return _answer(False, why, 1), False
-        form = view.form
+        form = self._offered(view)
         if form is None or form.id != dialog:
             return _answer(False, "stale", 2), False
         option = next((o for o in form.options if o.n == choice), None)

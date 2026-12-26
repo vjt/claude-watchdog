@@ -55,6 +55,20 @@ def tool_result():
         {"type": "tool_result", "tool_use_id": "t1", "content": "done"}]})
 
 
+def call(command, id="t1", name="Bash"):
+    return rec(type="assistant", message={"model": "claude-test", "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": id, "name": name, "input": {"command": command, "description": "d"}}]})
+
+
+def blocked(id="t1"):
+    """What auto mode's no leaves in the transcript, in Claude Code 2.1.358."""
+    return rec(type="user", permissionDecision={"decision": "reject", "source": "config", "reasonType": "classifier",
+                                                "reasonCode": "classifier:auto-mode"},
+               message={"role": "user", "content": [{"type": "tool_result", "is_error": True, "tool_use_id": id,
+                                                     "content": "Permission for this action was denied by the "
+                                                                "Claude Code auto mode classifier."}]})
+
+
 def stop_hooks():
     return rec(type="system", subtype="stop_hook_summary", hookCount=1, preventedContinuation=False)
 
@@ -138,6 +152,19 @@ def test_interrupt_and_api_error_end_the_turn():
 def test_bookkeeping_and_sidechain_records_change_nothing():
     s, _ = feed(turn() + bookkeeping() + rec(type="user", isSidechain=True, message={"content": "x"}))
     assert s.current(0) == wd.IDLE
+
+
+def test_the_last_call_if_auto_mode_blocked_it():
+    s, _ = feed(prompt() + call("rm a") + blocked() + reply() + turn_end())
+    assert s.blocked == "rm a"
+    s, _ = feed(prompt() + call("rm a") + call("rm b", "t2") + blocked("t1"))  # two in one reply
+    assert s.blocked is None
+    s, _ = feed(prompt() + call("rm a") + call("rm b", "t2") + blocked("t1") + blocked("t2"))
+    assert s.blocked == "rm b"
+    s, _ = feed(prompt() + call("rm a") + blocked() + call("ls", "t2") + tool_result())  # it went on without it
+    assert s.blocked is None
+    s, _ = feed(prompt() + call("rm a") + tool_result())  # an error of its own, or none
+    assert s.blocked is None
 
 
 def test_context_is_the_last_main_reply():
@@ -1544,6 +1571,64 @@ def test_the_id_of_a_card_holds_still():
 
 def dialog_of(r):
     return json.loads(r.extras[-1]["WATCHDOG_DIALOG"])
+
+
+FIVE = """set -e
+for d in 2023 2024; do
+  if [ -d "../shared-db-backups/$d" ]; then DANGEROUSLY_SKIP_SAFETY_CHECKS=1 rm -rf "../shared-db-backups/$d"; fi
+
+done
+echo "removed the shared backups of 2023 and 2024\""""
+
+
+def cut_card(row="│ │  DANGEROUSLY_SKIP_SAFETY_CHECKS=1 rm…\n│ │  fi\n"):
+    """Made up: Claude Code 2.1.358 shows a command whole or no card at all."""
+    text = fixture("blocked-lines")
+    whole = '│ │  DANGEROUSLY_SKIP_SAFETY_CHECKS=1 rm -rf "../shared-db-backups/$d";\n│ │  fi\n'
+    assert whole in text
+    return text.replace(whole, row)
+
+
+@pytest.mark.parametrize("text", [cut_card(), cut_card("│ │ …\n"),
+                                  cut_card()[cut_card().index("│ │ set -e"):]],  # its top scrolled away
+                         ids=["a row", "two rows", "the top"])
+def test_a_command_cut_on_the_screen_is_made_whole_from_the_transcript(tmp_path, text):
+    r = Rig(tmp_path, history=prompt() + call(FIVE) + blocked() + reply() + turn_end())
+    r.pane.screen = text
+    r.run(4)
+    d = dialog_of(r)
+    assert d["lines"][-6:] == ["│ " + line for line in FIVE.split("\n")]
+    assert [o["label"] for o in d["options"]] == ["this session", "once", "deny"]
+
+
+@pytest.mark.parametrize("last", [
+    turn(),  # a subagent's call was blocked, not one of this transcript
+    prompt() + call(FIVE) + tool_result() + reply() + turn_end(),
+    prompt() + call("rm -rf ../other") + blocked() + reply() + turn_end(),
+], ids=["no call", "a call that ran", "another call blocked"])
+def test_nobody_can_allow_a_command_that_cannot_be_read_whole(tmp_path, last):
+    r = serving(tmp_path, history=last)
+    r.pane.screen = cut_card()
+    r.run(4)
+    d = dialog_of(r)
+    assert d["options"] == [{"n": 3, "label": "deny"}]
+    assert d["lines"][-1] == "(this is not the whole command: to allow it, read it in the terminal)"
+    got = ask(r, {"kind": "answer", "dialog": d["id"], "choice": 2, "by": "alice"})
+    assert got == {"ok": False, "why": "no option 2 in this dialog", "exit": 1} and r.tmux.keys == []
+    # Nor when what is cut has no deny in sight: then there is nothing to offer.
+    r.pane.screen = cut_card().replace(" · ctrl+x d deny · Learn more", "")
+    r.run(4)
+    assert dialog_of(r)["options"] == []
+
+
+def test_a_command_with_an_ellipsis_of_its_own_is_whole(tmp_path):
+    r = Rig(tmp_path, history=prompt() + call('echo "wait…"; rm -rf ../old') + blocked() + reply() + turn_end())
+    text = fixture("blocked")
+    r.pane.screen = text.replace("DANGEROUSLY_SKIP_SAFETY_CHECKS=1 rm -rf ../shared-db-backups/2024",
+                                 'echo "wait…"; rm -rf ../old')
+    assert r.pane.screen != text
+    r.run(4)
+    assert len(dialog_of(r)["options"]) == 3
 
 
 def test_dialog_and_dialog_gone_once_per_dialog(tmp_path):
