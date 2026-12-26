@@ -284,6 +284,7 @@ class FakePane:
         self.typed = ""
         self.busy = False
         self.screen = None      # a fixed screen instead of the rendered one
+        self.card = ()          # the lines of a card over the box: hidden by a turn, gone with a prompt
         self.swallow = 0        # how many type() calls get lost
 
 
@@ -309,7 +310,8 @@ class FakeTmux:
         p = self._p(pane)
         if p.screen is not None:
             return p.screen
-        return BUSY.replace("❯\xa0", "❯\xa0" + p.typed) if p.busy else screen(typed=p.typed)
+        return (BUSY.replace("❯\xa0", "❯\xa0" + p.typed) if p.busy
+                else screen(above=("● Done.", "", DONE, "", *p.card), typed=p.typed))
 
     def type(self, pane, text):
         p = self._p(pane)
@@ -339,6 +341,8 @@ class FakeTmux:
                 self.on_shell(text)
                 return True
             self.submitted.append(text)
+            if text != wd.RELOAD:  # measured on 2.1.358: a local command leaves the card there
+                p.card = ()
             if self.on_submit:
                 self.on_submit(text)
         return True
@@ -1903,6 +1907,64 @@ def test_answer_that_does_not_close_the_dialog_says_so(tmp_path):
     got = ask(r, {"kind": "answer", "dialog": dialog_of(r)["id"], "choice": 2, "by": "vjt"}, seconds=10)
     assert got == {"ok": False, "why": "the dialog is still on screen after the key", "exit": 2}
     assert r.tmux.keys == [("type", "2")]
+
+
+def card(name="blocked"):
+    lines = fixture(name).splitlines()
+    return lines[next(i for i, line in enumerate(lines) if line.startswith("╭ ")):
+                 next(i for i, line in enumerate(lines) if line.startswith("╰ ")) + 1]
+
+
+def test_one_question_is_announced_once_whatever_ticks_around_it(tmp_path):
+    r = serving(tmp_path, history=turn())
+    before, during, after = (fixture(f"blocked-bg{n}") for n in ("", "-turn", "-after"))
+    foot = "  ⏵⏵ auto mode on"
+    clock = "│ ⚠ Claude Code will automatically block this request in %s, to\n│ avoid holding up an unattended session\n╰ "
+    looks = [before, before.replace(foot, "  3m 12s ·" + foot), before.replace(foot, "  3m 14s ·" + foot),
+             before.replace("❯\xa0\n", "❯\xa0half a sentence\n"), before.replace("✻ Sautéed for 16s", "✻ Sautéed for 18s"),
+             during, during.replace("Symbioting…", "Symbioting… (3s · ↓ 12 tokens)"), after, before]
+    assert len(set(looks)) == len(looks) - 1
+    for look in looks:
+        r.pane.screen = look
+        r.run(10)
+    assert [e for e, _ in r.notes] == ["dialog"] and r.tmux.keys == []
+    # Made up: a card has not been seen to count down, a permission prompt has.
+    r.pane.screen = before.replace("╰ ", clock % "1:56")
+    r.run(10)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone", "dialog"]
+    for left in ("1:54", "0:09"):
+        r.pane.screen = before.replace("╰ ", clock % left)
+        r.run(10)
+    assert len(r.notes) == 3
+
+
+def test_a_question_hidden_by_a_turn_is_still_open(tmp_path):
+    r = serving(tmp_path, history=turn())
+    r.pane.card = card()
+    r.run(4)
+    req = {"kind": "answer", "dialog": dialog_of(r)["id"], "choice": 3, "by": "alice"}
+    r.pane.busy = True
+    r.write(prompt("<task-notification>"), tool_use())
+    r.run(60)
+    # Not stale: the page would drop it, and it comes back.
+    hidden = {"ok": False, "why": "a turn is running: the question comes back when it ends", "exit": 2}
+    assert ask(r, req) == hidden
+    r.pane.busy, r.pane.card = False, ()  # drawn between two states of the screen, the turn not over yet
+    assert ask(r, req) == hidden
+    assert [e for e, _ in r.notes] == ["dialog"] and r.tmux.keys == []
+    r.write(tool_result(), reply(), turn_end())  # this time it does not come back
+    r.run(4)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone"]
+    assert ask(r, req)["why"] == "stale"
+
+
+def test_a_question_goes_with_its_session(tmp_path):
+    r = Rig(tmp_path, history=prompt() + tool_use())
+    r.pane.screen = fixture("blocked")
+    r.run(4)
+    r.pane.screen = "$ claude\nKilled\n$ "
+    r.run(4)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone"]
 
 
 def asked(tmp_path, keys):

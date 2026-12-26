@@ -324,6 +324,7 @@ class Dialog:
     options: list[Option] = field(default_factory=list)
     numbered: bool = False
     cursor: int | None = None  # the n of the option under "❯"
+    modal: bool = True      # in the input box's place; a card is not
     cut: int | None = None  # on a card that does not show the whole command: where in lines it starts
 
     @classmethod
@@ -381,7 +382,7 @@ class Dialog:
             start = max((i for i, line in enumerate(lines) if not re.match(CHORD, line)), default=0)
         whole = title != NO_TOP and "…" not in "".join(lines[start:])
         return cls(id=_digest("\n".join([title, *lines, above[foot]])), title=title, lines=lines, options=options,
-                   cut=None if whole else start)
+                   modal=False, cut=None if whole else start)
 
     def offered(self, blocked: str | None) -> Dialog:
         """This dialog as somebody may answer it. A command cut on the screen is put back whole
@@ -1162,7 +1163,7 @@ class Watchdog:
             self.manual = False
             self.log(f"SIGUSR1 ignored: {self._under_way()}")
         state = self.session.current(now) if self.session is not None else None
-        self._watch_dialog()
+        self._watch_dialog(state)
         if self.spool is not None and self._serve(state):
             self._save()
             return  # keys went in: the next tick reads what they started
@@ -1564,16 +1565,20 @@ class Watchdog:
         return d
 
     # dialogs: announced once when one shows, and when it goes. A pane that
-    # cannot be found or read says nothing either way.
+    # cannot be found or read says nothing either way, nor does one that runs a
+    # turn say anything of a card: Claude Code hides it, and draws it again after
+    # a turn that nobody typed (a background job ended, a watch had something).
 
-    def _watch_dialog(self) -> None:
+    def _watch_dialog(self, state: str | None) -> None:
         pane, _ = find_pane(self.cfg, self.tmux)
         raw = self.tmux.capture(pane) if pane else None
         if raw is None:
             return
-        form = self._offered(PaneView.parse(raw))
+        view = PaneView.parse(raw)
+        form = self._offered(view)
         old = self.dialog
-        if (form and (form.id, form.options)) == (old and (old.id, old.options)) and not self.answered:
+        same = (form and (form.id, form.options)) == (old and (old.id, old.options))
+        if (same or self._hidden(view, state)) and not self.answered:
             return
         self.answered = False
         self.dialog = form
@@ -1587,6 +1592,11 @@ class Watchdog:
         if form:
             self.notify("dialog", f"{label}: dialog open in pane {pane}: {form.summary()}",
                         {"WATCHDOG_DIALOG": json.dumps(form.as_dict(), ensure_ascii=False)})
+
+    def _hidden(self, view: PaneView, state: str | None) -> bool:
+        """Whether a turn hides the card last seen."""
+        return (self.dialog is not None and not self.dialog.modal and view.box and view.form is None
+                and (view.busy or state not in (None, IDLE)))
 
     def _offered(self, view: PaneView) -> Dialog | None:
         return view.form and view.form.offered(self.session and self.session.blocked)
@@ -1681,7 +1691,7 @@ class Watchdog:
                 return _answer(False, 'answer needs "dialog", the id of the dialog', 1), False
             if isinstance(choice, bool) or not isinstance(choice, int):
                 return _answer(False, 'answer needs "choice", an option\'s number', 1), False
-            return self._answer_dialog(dialog, choice, by or "someone")
+            return self._answer_dialog(dialog, choice, by or "someone", state)
         return _answer(False, f"unknown kind {kind!r}: unstop or answer", 1), False
 
     def _look(self) -> tuple[str | None, PaneView | None, str]:
@@ -1712,13 +1722,15 @@ class Watchdog:
             return _answer(False, why, 2), True
         return _answer(True, f"typed into pane {pane}", 0), True
 
-    def _answer_dialog(self, dialog: str, choice: int, by: str) -> tuple[dict, bool]:
+    def _answer_dialog(self, dialog: str, choice: int, by: str, state: str | None) -> tuple[dict, bool]:
         """The option's key, or keys, into the dialog that is on screen now, if it is
         still the one asked about; then see it go."""
         pane, view, why = self._look()
         if view is None:
             return _answer(False, why, 1), False
         form = self._offered(view)
+        if self._hidden(view, state) and self.dialog.id == dialog:
+            return _answer(False, "a turn is running: the question comes back when it ends", 2), False
         if form is None or form.id != dialog:
             return _answer(False, "stale", 2), False
         option = next((o for o in form.options if o.n == choice), None)
