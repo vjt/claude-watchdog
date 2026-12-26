@@ -1059,6 +1059,7 @@ class Watchdog:
         self.w_tries = 0                # reloads typed in this incident
         self.w_evidence: Path | None = None
         self.dialog: Dialog | None = None   # the dialog on screen, as last announced
+        self.dialog_since = clock.time()    # when it was announced
         self.answered = False               # it was answered: seen again, it asks again
         self.spool: Path | None = None      # where requests come in, once served
         self._lock: int | None = None       # held as long as this process watches the session
@@ -1408,30 +1409,29 @@ class Watchdog:
 
     def _clearing(self, now: float, state: str) -> None:
         c = self.cfg
+        if state != IDLE:
+            # A /clear typed now would wait in Claude Code's queue until the
+            # turn ends, while the turn keeps writing the old transcript.
+            self.note("wait", "waiting for the turn to end before /clear")
+        elif self.turns_at_warn is not None and self.session.turns > self.turns_at_warn + 1:
+            self.log("another turn ran after the warning's: its notes are old, starting over")
+            self.manual = self.reason == MANUAL
+            self._enter(ARMED, now)
+            return
+        else:
+            self._save()  # stopped right after the Enter it has to know that it owes a resume prompt
+            if self._type("/clear", f"/clear ({self.reason})"):
+                self.last_clear = now
+                self._enter(CLEARED, now)
+                if self.forced_clear:  # people see the session lose its thread: say why
+                    self.tried["clear"] = False
+                    self.notify("forced-clear", fmt(c.forced_clear_msg, label=c.label, reason=self.reason))
+                return
         if now - self.phase_since >= c.clear_lost_sec:
             self.notify("clear-abandoned", f"{c.label}: gave up on /clear ({self.reason}) "
                         f"after {c.clear_lost_sec}s without a chance to type it")
             self.last_clear = now
             self._enter(ARMED, now)
-            return
-        if state != IDLE:
-            # A /clear typed now would wait in Claude Code's queue until the
-            # turn ends, while the turn keeps writing the old transcript.
-            self.note("wait", "waiting for the turn to end before /clear")
-            return
-        if self.turns_at_warn is not None and self.session.turns > self.turns_at_warn + 1:
-            self.log("another turn ran after the warning's: its notes are old, starting over")
-            self.manual = self.reason == MANUAL
-            self._enter(ARMED, now)
-            return
-        self._save()  # stopped right after the Enter it has to know that it owes a resume prompt
-        if not self._type("/clear", f"/clear ({self.reason})"):
-            return
-        self.last_clear = now
-        self._enter(CLEARED, now)
-        if self.forced_clear:  # people see the session lose its thread: say why
-            self.tried["clear"] = False
-            self.notify("forced-clear", fmt(c.forced_clear_msg, label=c.label, reason=self.reason))
 
     def _cleared(self, now: float, state: str) -> None:
         # Latched: whatever the old transcript still says, nothing fires until
@@ -1513,7 +1513,7 @@ class Watchdog:
         elif not self._attempted:
             if state != IDLE:
                 self.note("w-wait", f"{RELOAD} waiting for the turn to end")
-            elif self._type(RELOAD, f"{RELOAD} (watchd DEAD)"):
+            elif self._type(RELOAD, f"{RELOAD} (watchd DEAD)", prompt=False):
                 self.w_tries += 1
                 self.w_phase = W_RELOADED
                 self.w_next = self.clock.time() + self.watchd.lease_sec()
@@ -1581,7 +1581,7 @@ class Watchdog:
         if (same or self._hidden(view, state)) and not self.answered:
             return
         self.answered = False
-        self.dialog = form
+        self.dialog, self.dialog_since = form, self.clock.time()
         label = self.cfg.label
         if old and form and (old.title, old.options) == (form.title, form.options):
             changed = [line.strip() for line in form.lines if line not in old.lines]
@@ -1776,7 +1776,10 @@ class Watchdog:
 
     # typing
 
-    def _type(self, text: str, what: str, escalate: bool = True) -> bool:
+    def _type(self, text: str, what: str, escalate: bool = True, prompt: bool = True) -> bool:
+        """Type a line once the pane is free for it. A prompt, or a /clear, takes
+        a card away unanswered, so it waits for the answer as long as a /clear may
+        wait; another local command leaves the card there."""
         self._attempted = True
         pane, why = find_pane(self.cfg, self.tmux)
         if pane is None:
@@ -1786,6 +1789,13 @@ class Watchdog:
             return self._blocked(what, f"cannot read pane {pane}", escalate)
         view = PaneView.parse(raw)
         block = view.blocker()
+        if block == ASKED:
+            asked = self.clock.time() - self.dialog_since if self.dialog else 0
+            if not prompt:
+                block = None
+            elif asked >= self.cfg.clear_lost_sec:
+                block = None
+                self.log(f"{what}: nobody answered in {int(asked)}s, going on without the blocked command")
         if block:
             # Someone at the keyboard can see it: no escalation for typing. A
             # session that waits for its resume prompt does not show it.

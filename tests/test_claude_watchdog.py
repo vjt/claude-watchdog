@@ -1967,6 +1967,78 @@ def test_a_question_goes_with_its_session(tmp_path):
     assert [e for e, _ in r.notes] == ["dialog", "dialog-gone"]
 
 
+def test_a_prompt_waits_for_a_question_but_not_for_ever(tmp_path):
+    # The next prompt takes the card away for good. Over budget, with the card up:
+    r = Rig(tmp_path, history=turn(ctx=OVER), escalate_sec=300, clear_lost_sec=1800)
+    r.pane.card = card()
+    r.run(1790)
+    assert r.sent == [] and [e for e, _ in r.notes] == ["dialog", "escalate"]
+    assert wd.ASKED in r.notes[1][1]
+    r.run(30)  # nobody answered: the session comes first, and its notes can say what was blocked
+    assert is_warning(r.sent[0]) and r.clears() == ["/clear"]
+    assert any("nobody answered" in line for line in r.logs)
+    assert [e for e, _ in r.notes] == ["dialog", "escalate", "recovered", "dialog-gone"]
+
+
+def test_an_answer_lets_the_waiting_prompt_go(tmp_path):
+    r = Rig(tmp_path, history=turn(ctx=OVER))
+    r.pane.card = card()
+    r.run(60)
+    assert r.sent == []
+    r.pane.card = ()
+    r.run(4)
+    assert is_warning(r.sent[0])
+
+
+def test_a_clear_waits_for_a_question_and_is_not_abandoned_for_it(tmp_path):
+    # The warning's turn ends with a blocked command: what it wanted to write, maybe.
+    r = Rig(tmp_path, history=turn(ctx=OVER), clear_lost_sec=1800)
+
+    def answer(text):
+        r.write(turn())
+        if is_warning(text):
+            r.pane.card = card()
+    r.on_prompt = answer
+    r.run(1790)
+    assert len(r.sent) == 1 and is_warning(r.sent[0])
+    r.run(30)
+    assert r.clears() == ["/clear"] and "clear-abandoned" not in [e for e, _ in r.notes]
+
+
+def test_a_nudge_leaves_a_question_alone_as_long(tmp_path):
+    r = Rig(tmp_path, history=turn(), nudge_sec=600, idle_sec=0, clear_lost_sec=1800)
+    r.pane.card = card()
+    r.run(1790)
+    assert r.sent == [] and [e for e, _ in r.notes] == ["dialog"]
+    r.run(30)
+    assert len(r.sent) == 1 and "NUDGE" in r.sent[0]
+
+
+def test_unstop_does_not_take_a_question_away(tmp_path):
+    r = serving(tmp_path, history=turn())
+    r.pane.card = card()
+    r.run(4)
+    assert ask(r, UNSTOP) == {"ok": False, "why": wd.ASKED, "exit": 2}
+    assert r.tmux.keys == [] and r.pane.card
+
+
+def test_a_reload_goes_in_under_a_question(tmp_path):
+    board = FakeBoard(tmp_path, verdict="DEAD")
+    r = Rig(tmp_path, history=turn(), watchd=board)
+    r.on_reload = lambda: setattr(board, "verdict", "ok")
+    r.pane.card = card()
+    r.run(10)
+    assert r.sent == [wd.RELOAD] and r.pane.card  # a local command leaves the card there
+    assert [e for e, _ in r.notes] == ["dialog"]
+
+
+def test_nothing_answers_a_question_by_itself(tmp_path):
+    r = serving(tmp_path, history=turn(), idle_sec=0)
+    r.pane.card = card()
+    r.run(4 * 3600)
+    assert r.tmux.keys == [] and r.pane.card and [e for e, _ in r.notes] == ["dialog"]
+
+
 def asked(tmp_path, keys):
     """A session with the card of a blocked command on screen, announced;
     keys(pane, key) is what each key does to it."""
