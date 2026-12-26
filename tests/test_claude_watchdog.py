@@ -1471,6 +1471,77 @@ def test_no_dialog_where_there_is_none(text):
     assert wd.Dialog.parse(text) is None and wd.PaneView.parse(text).form is None
 
 
+# After auto mode blocked a command, Claude Code draws a card above the input box,
+# which stays. Captured from 2.1.358 at 71 columns, or at those in the name.
+RUN_ANYWAY = "Run anyway? Auto mode blocked it: Destructive or Unwanted Actions"
+ALL = [("this session", ("C-x", "y")), ("once", ("C-x", "o")), ("deny", ("C-x", "d"))]
+
+
+@pytest.mark.parametrize("name, title, lines, options", [
+    ("blocked", RUN_ANYWAY, ["Claude says: Run the command from four.md once, as written",
+                             "DANGEROUSLY_SKIP_SAFETY_CHECKS=1 rm -rf ../shared-db-backups/2024"], ALL),
+    # The pane has no room for the last hint, and cuts what Claude says; the title wraps.
+    ("blocked-50col", "Run anyway? Auto mode blocked it: Destructive or", [
+        "Unwanted Actions", "Claude says: Run the command from four.md once,…",
+        "│ DANGEROUSLY_SKIP_SAFETY_CHECKS=1 rm -rf", "│  ../shared-db-backups/2024"], ALL[:2]),
+    # The hints wrap: only what the last row holds is a hint for sure.
+    ("blocked-30col", "Run anyway? Auto mode", [
+        "blocked it: Destructive or", "Unwanted Actions", "Claude says: Run the comman…",
+        "│ DANGEROUSLY_SKIP_SAFETY_CH", "│ ECKS=1 rm -rf", "│  ../shared-db-backups/2024",
+        "ctrl+x y this session ·"], ALL[1:2]),
+    ("blocked-lines-160col", RUN_ANYWAY, [
+        "Claude says: Run the command from five.md once as written", "│ set -e", "│ for d in 2023 2024; do",
+        '│   if [ -d "../shared-db-backups/$d" ]; then DANGEROUSLY_SKIP_SAFETY_CHECKS=1 rm -rf '
+        '"../shared-db-backups/$d"; fi', "│", "│ done", '│ echo "removed the shared backups of 2023 and 2024"'], ALL),
+])
+def test_the_card_of_a_blocked_command_is_a_dialog(name, title, lines, options):
+    v = wd.PaneView.parse(fixture(name))
+    assert v.box and not v.dialog and not v.busy
+    assert (v.form.title, v.form.lines) == (title, lines)
+    assert [(o.label, o.keys) for o in v.form.options] == options
+    assert [o.n for o in v.form.options] == list(range(1, len(options) + 1))
+    assert v.blocker() == wd.ASKED
+
+
+def test_the_card_is_read_whatever_is_around_it():
+    text = fixture("blocked-lines")
+    form = wd.PaneView.parse(text).form
+    assert len(form.lines) == 9 and [o.label for o in form.options] == ["this session", "once", "deny"]
+    hints = "╰ ctrl+x y this session · ctrl+x o once · ctrl+x d deny · Learn more\n"
+    assert hints in text
+    # A notice may come between it and the box.
+    notice = text.replace(hints, hints + " " * 31 + "✔ Update installed · /restart to apply\n")
+    assert wd.PaneView.parse(notice).form == form
+    # A draft in the box, the first of the two keys, a suggestion: the card stays.
+    v = wd.PaneView.parse(fixture("blocked-chord"))
+    assert v.typed == "some draft" and len(v.form.options) == 3 and v.blocker() == "someone is typing in the input box"
+    assert wd.PaneView.parse(fixture("blocked-subagent")).form.title == RUN_ANYWAY
+    # What the conversation went on after is a picture of a card, and a frame without keys is no question.
+    assert wd.PaneView.parse(text.replace(hints, hints + "\n● Something said after it.\n")).form is None
+    assert wd.PaneView.parse(text.replace(hints, "╰ Learn more\n")).form is None
+
+
+def test_no_card_when_claude_code_shows_none():
+    # A pane too short for the whole command gets a notice and no keys; a turn hides the card.
+    v = wd.PaneView.parse(fixture("blocked-no-room"))
+    assert v.box and v.form is None and v.blocker() is None
+    v = wd.PaneView.parse(fixture("blocked-bg-turn"))
+    assert v.busy and v.form is None
+
+
+def test_the_id_of_a_card_holds_still():
+    def ident(text):
+        return wd.PaneView.parse(text).form.id
+    # The same question before and after a turn that a background job started:
+    # another footer, another spinner line above, other text over it.
+    assert ident(fixture("blocked-bg")) == ident(fixture("blocked-bg-after"))
+    names = ("blocked", "blocked-50col", "blocked-lines", "blocked-lines-60col", "blocked-bg", "blocked-chord")
+    assert len({ident(fixture(n)) for n in names}) == len(names)
+    # A key that now does something else is another question.
+    text = fixture("blocked")
+    assert ident(text) != ident(text.replace("ctrl+x y this session", "ctrl+x y always"))
+
+
 def dialog_of(r):
     return json.loads(r.extras[-1]["WATCHDOG_DIALOG"])
 

@@ -254,6 +254,34 @@ OPTION = re.compile(r"(\d+)\.\s+(\S.*)")
 COUNTDOWN = re.compile(r"\s+".join(
     r"⚠ Claude Code will automatically block this request in \S+ to avoid holding up an unattended session".split()))
 CURSOR = "❯"
+NO_TOP = "(the top of this dialog is off the screen)"
+
+# Auto mode blocked a command and Claude stopped without it: Claude Code asks about it in a
+# card above the input box. The box stays, and works.
+#
+#   ╭ Run anyway? Auto mode blocked it: Destructive or Unwanted Actions
+#   │ Claude says: Run the command from two.md
+#   │ │ set -e                                    the command; "│" once if it takes one row
+#   │ │ rm -rf ../old
+#   ╰ ctrl+x y this session · ctrl+x o once · ctrl+x d deny · Learn more
+#                          ✔ Update installed · /restart to apply      a notice, if any
+#   ──────────────────────────────────            the input box
+#
+# The keys are in its last row, each option a chord and its label. A narrow pane drops hints
+# from the end, then wraps them: what the last row holds is read, no more. The conversation
+# starts at column 0, so a card with some of it below is an old picture.
+CHORD = r"(?:ctrl|alt)\+\S"
+KEY_HINT = re.compile(rf"({CHORD}(?: (?:{CHORD}|\S)(?= ))*) (\S.*)")
+ASKED = "auto mode asks about a command it blocked"
+
+
+def _digest(text: str) -> str:
+    """The id of a dialog: of its text without the countdown."""
+    return hashlib.sha256(COUNTDOWN.sub("", text).encode("utf-8")).hexdigest()
+
+
+def _tmux_key(hint: str) -> str:
+    return hint.replace("ctrl+", "C-").replace("alt+", "M-")
 
 
 def _box_drawing(line: str) -> bool:
@@ -265,6 +293,7 @@ def _box_drawing(line: str) -> bool:
 class Option:
     n: int
     label: str  # the option's first line; a wrapped rest, or a description, is in lines
+    keys: tuple[str, ...] = ()  # what picks it, on a card: tmux's names
 
 
 @dataclass
@@ -297,17 +326,35 @@ class Dialog:
         if not body:
             return None
         if top < 0:  # taller than the pane: what starts it, title and all, cannot be read
-            body.insert(0, "(the top of this dialog is off the screen)")
+            body.insert(0, NO_TOP)
         # Moving the cursor is the same dialog: "❯" becomes a space, columns stay.
         plain = [line.replace(CURSOR, " ") for line in body]
-        ident = hashlib.sha256(COUNTDOWN.sub("", "\n".join(plain)).encode("utf-8")).hexdigest()
         options, numbered, cursor = cls._options(body)
         rest = [line for line in plain[1:] if not _box_drawing(line)]
         while rest and not rest[0].strip():
             rest.pop(0)
         indent = min((len(line) - len(line.lstrip()) for line in rest if line.strip()), default=0)
-        return cls(id=ident, title=plain[0].strip(), lines=[line[indent:] for line in rest],
+        return cls(id=_digest("\n".join(plain)), title=plain[0].strip(), lines=[line[indent:] for line in rest],
                    options=options, numbered=numbered, cursor=cursor)
+
+    @classmethod
+    def card(cls, above: list[str]) -> Dialog | None:
+        """The card in the lines above the input box, or None when there is none
+        or it has no keys."""
+        foot = next((i for i in range(len(above) - 1, -1, -1) if above[i][:1].strip()), None)
+        if foot is None or not above[foot].startswith("╰ "):
+            return None
+        hints = [KEY_HINT.fullmatch(part.strip()) for part in above[foot][2:].split("·")]
+        options = [Option(n, m.group(2), tuple(_tmux_key(k) for k in m.group(1).split()))
+                   for n, m in enumerate(filter(None, hints), 1)]
+        if not options:
+            return None
+        top = foot
+        while top and above[top - 1].startswith("│"):
+            top -= 1
+        lines = [line[2:] for line in above[top:foot]]
+        title = above[top - 1][2:] if top and above[top - 1].startswith("╭ ") else NO_TOP
+        return cls(id=_digest("\n".join([title, *lines, above[foot]])), title=title, lines=lines, options=options)
 
     @staticmethod
     def _options(body: list[str]) -> tuple[list[Option], bool, int | None]:
@@ -365,7 +412,7 @@ class PaneView:
     typed: str = ""
     busy: bool = False
     dialog: bool = False
-    form: Dialog | None = None  # the dialog, when one can be read off the screen
+    form: Dialog | None = None  # the dialog, or the card over the box, when one can be read off the screen
 
     @classmethod
     def parse(cls, text: str) -> PaneView:
@@ -390,6 +437,7 @@ class PaneView:
                   or any(SPINNER.search(line) for line in above)),
             # Only the footer: a reply above the box may well read "1. Yes".
             dialog=any(DIALOG.search(line) for line in below),
+            form=Dialog.card(lines[:top]),
         )
 
     def blocker(self) -> str | None:
@@ -402,6 +450,8 @@ class PaneView:
             return "a turn is running"
         if self.typed:
             return "someone is typing in the input box"
+        if self.form:
+            return ASKED
         return None
 
 
