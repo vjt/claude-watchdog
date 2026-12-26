@@ -1058,6 +1058,7 @@ class Watchdog:
         self.w_tries = 0                # reloads typed in this incident
         self.w_evidence: Path | None = None
         self.dialog: Dialog | None = None   # the dialog on screen, as last announced
+        self.answered = False               # it was answered: seen again, it asks again
         self.spool: Path | None = None      # where requests come in, once served
         self._lock: int | None = None       # held as long as this process watches the session
         self._notify = notify or (lambda event, text, extra=None: run_notify(
@@ -1572,8 +1573,9 @@ class Watchdog:
             return
         form = self._offered(PaneView.parse(raw))
         old = self.dialog
-        if (form and (form.id, form.options)) == (old and (old.id, old.options)):
+        if (form and (form.id, form.options)) == (old and (old.id, old.options)) and not self.answered:
             return
+        self.answered = False
         self.dialog = form
         label = self.cfg.label
         if old and form and (old.title, old.options) == (form.title, form.options):
@@ -1711,7 +1713,7 @@ class Watchdog:
         return _answer(True, f"typed into pane {pane}", 0), True
 
     def _answer_dialog(self, dialog: str, choice: int, by: str) -> tuple[dict, bool]:
-        """The option's key into the dialog that is on screen now, if it is
+        """The option's key, or keys, into the dialog that is on screen now, if it is
         still the one asked about; then see it go."""
         pane, view, why = self._look()
         if view is None:
@@ -1726,7 +1728,14 @@ class Watchdog:
 
         def same(v: PaneView) -> bool:
             return v.form is not None and v.form.id == dialog
-        if form.numbered:
+        if option.keys:
+            for i, key in enumerate(option.keys):
+                # Claude Code waits 3 s for a chord's next key, and forgets the first.
+                if i and not self._seen(pane, same, tries=1):
+                    return _answer(False, "the dialog went before its last key", 2), True
+                if not self.tmux.key(pane, key):
+                    return _answer(False, f"tmux send-keys failed on {pane}", 1), bool(i)
+        elif form.numbered:
             if not 0 <= choice <= 9:
                 return _answer(False, f"option {choice} has no key of its own", 1), False
             if not self.tmux.type(pane, str(choice)):
@@ -1740,12 +1749,13 @@ class Watchdog:
             self.tmux.key(pane, "Enter")
         if not self._seen(pane, lambda v: not same(v)):
             return _answer(False, "the dialog is still on screen after the key", 2), True
+        self.answered = True
         return _answer(True, f"option {choice} ({option.label}) chosen in pane {pane}", 0), True
 
-    def _seen(self, pane: str, done) -> bool:
-        """Whether a capture shows done(view) within VERIFY_TRIES looks. A
-        capture that fails shows nothing."""
-        for _ in range(VERIFY_TRIES):
+    def _seen(self, pane: str, done, tries: int = VERIFY_TRIES) -> bool:
+        """Whether a capture shows done(view) within so many looks. A capture
+        that fails shows nothing."""
+        for _ in range(tries):
             self.clock.sleep(VERIFY_GAP)
             raw = self.tmux.capture(pane)
             if raw is not None and done(PaneView.parse(raw)):

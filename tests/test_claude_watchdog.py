@@ -1905,6 +1905,57 @@ def test_answer_that_does_not_close_the_dialog_says_so(tmp_path):
     assert r.tmux.keys == [("type", "2")]
 
 
+def asked(tmp_path, keys):
+    """A session with the card of a blocked command on screen, announced;
+    keys(pane, key) is what each key does to it."""
+    r = serving(tmp_path, history=turn())
+    r.pane.screen = fixture("blocked")
+    r.tmux.on_dialog_key = keys
+    r.run(4)
+    return r, {"kind": "answer", "dialog": dialog_of(r)["id"], "choice": 2, "by": "alice"}
+
+
+def test_answer_types_the_keys_of_the_card_and_sees_it_go(tmp_path):
+    def key(pane, k):
+        if (pane.screen, k) == (fixture("blocked"), "C-x"):  # the footer now shows the second keys
+            pane.screen = pane.screen.replace("⏵⏵ auto mode on (shift+tab to cycle)", "y this session · o once · d deny")
+        elif k == "o" and "o once · d deny\n" in pane.screen:
+            pane.screen = None
+    r, req = asked(tmp_path, key)
+    assert ask(r, req) == {"ok": True, "why": "option 2 (once) chosen in pane %1", "exit": 0}
+    assert r.tmux.keys == [("key", "C-x"), ("key", "o")]
+    r.run(4)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone"] and r.sent == []
+
+
+def test_answer_stops_when_the_card_goes_between_its_keys(tmp_path):
+    r, req = asked(tmp_path, lambda pane, k: setattr(pane, "screen", fixture("blocked-lines")))
+    assert ask(r, req) == {"ok": False, "why": "the dialog went before its last key", "exit": 2}
+    assert r.tmux.keys == [("key", "C-x")]
+
+
+def test_answer_that_leaves_the_card_says_so(tmp_path):
+    r, req = asked(tmp_path, lambda pane, k: None)
+    assert ask(r, req, seconds=10) == {"ok": False, "why": "the dialog is still on screen after the key", "exit": 2}
+    assert r.tmux.keys == [("key", "C-x"), ("key", "o")]
+    assert [e for e, _ in r.notes] == ["dialog"]
+
+
+def test_a_question_that_comes_back_after_its_answer_is_asked_again(tmp_path):
+    # Claude tried again and auto mode blocked it again, all between two polls.
+    def key(pane, k):
+        if k == "o":
+            pane.screen = None
+    r, req = asked(tmp_path, key)
+    held, result = submit(r, req)
+    r.wd.tick()
+    assert json.loads(result.read_text())["ok"]
+    held.close()
+    r.pane.screen = fixture("blocked")
+    r.run(10)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone", "dialog"]
+
+
 @pytest.mark.parametrize("req, why", [
     ({"kind": "unstop"}, 'unstop needs "by"'),
     ({"kind": "unstop", "by": "\x1b\x07"}, 'unstop needs "by"'),
