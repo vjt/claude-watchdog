@@ -8,8 +8,8 @@ prompt into the pane when the session is stuck on a refusal, has read too much c
 idle too long. It can also nudge an idle session back into a turn, and revive the session's
 [watchd](https://github.com/vjt/claude-watchd) plugin when it dies inside a session that does not.
 A session that is killed it reports, starts again in its pane, and tells to go on.
-It announces a dialog that opens in the pane (a permission prompt, a question, folder trust), and
-answers it, or types a restore after an Esc, when another program asks through `request`: the
+It announces a dialog that opens in the pane (a permission prompt, a question, folder trust, a command
+that auto mode blocked), and answers it, or types a restore after an Esc, when another program asks through `request`: the
 watchdog stays the one thing that types into the pane.
 
 One Python file, standard library only. One instance per session, configured by environment.
@@ -236,6 +236,36 @@ border:
   be seen. Whoever answers it answers for more than that. When the text of an open dialog changes by
   itself it is announced again under its new `id`, and the log has the lines that changed.
 
+**A command that auto mode blocked.** When Claude's turn ends and its last call was a command that auto
+mode blocked, Claude Code asks about it in a card above the input box, which stays and works:
+
+```
+╭ Run anyway? Auto mode blocked it: Destructive or Unwanted Actions       title
+│ Claude says: Remove the old backups                                     its lines
+│ │ set -e
+│ │ rm -rf ../backups/2023
+╰ ctrl+x y this session · ctrl+x o once · ctrl+x d deny · Learn more      options, with their keys
+──────────────────────────────────────────────────────────────────────
+❯
+```
+
+It is a dialog like the others: `dialog`, `dialog-gone`, the same JSON. The options are read off the last
+row: a narrow pane shows fewer hints, and only what it shows can be chosen. What was measured on
+2.1.358, and what follows from it:
+
+- The card stays until it is answered, or a prompt or `/clear` goes in. A turn that nobody typed (a
+  background job ended) hides it and it comes back, so while a turn runs it counts as still open.
+- Claude Code draws it only if the whole command fits. If not, it prints `Blocked by auto mode … ·
+  /permissions to review`, without keys: there is nothing to announce, and `/permissions` in the
+  terminal is the way. A blocked `Monitor` call got no card either.
+- Nobody can say yes to a command they cannot read whole. If a row of it ends up cut (`…`), or the top is
+  off the screen, `lines` gets it whole from the transcript, when the session's last call is the blocked
+  one and what shows matches it. Else `deny` is the only option, and the last of `lines` says why.
+- The watchdog's own prompts (the warning, `/clear`, the resume prompt, the nudge) would take the
+  question away, so they wait for the answer, with the usual `escalate`, for `WATCHDOG_CLEAR_LOST_SEC`
+  from when it was announced. Then they go in: the warning lets the session note what was blocked.
+  `/reload-plugins` goes in at once, it leaves the card there.
+
 ## Requests
 
 A program that is not at the keyboard asks the watchdog to type for it, so the watchdog stays the
@@ -256,13 +286,17 @@ error or no answer. `--timeout <sec>` (default 60) is how long it waits.
   text: an escape would be a key). After an Esc, Claude Code takes nothing from a plugin until a
   person types into the session; this is that input, sent only when someone asks for it. It goes
   in under the guards of every typed line, and never waits for them: a draft in the input box, a
-  dialog, a turn running (the transcript's or the pane's), or a `/clear` under way, and the answer
-  is `ok: false` with that reason, exit 2.
+  dialog, a blocked command's card, a turn running (the transcript's or the pane's), or a `/clear`
+  under way, and the answer is `ok: false` with that reason, exit 2.
 - **`answer`** captures the pane again and checks that the dialog on screen still has id `dialog`;
   a different one, or none, is `{"ok": false, "why": "stale"}`. Then option `choice`'s key: its
   digit, which picks and confirms a numbered option, alone; for an unnumbered list (folder trust,
-  where a digit does nothing) the arrows to it, then Enter. Then it checks that the dialog left
-  the screen; still there is `ok: false`, exit 2.
+  where a digit does nothing) the arrows to it, then Enter; for a blocked command's card the keys
+  the card shows (`ctrl+x`, then `o`), with a look before each next one that the same card is there.
+  Then it checks that the dialog left the screen; still there is `ok: false`, exit 2. While a turn
+  hides the card the answer is `ok: false`, `a turn is running`, not `stale`: ask again after it.
+  `ok: true` says the keys were taken: after a yes Claude tries again, and auto mode checks again.
+  Nothing answers a dialog but this request.
 
 **The spool**, `WATCHDOG_STATE_DIR/requests/`: `request` writes `<id>.json` (under a temporary
 name, then renamed) and holds a `flock` on it until it has its answer or gives up. The watchdog
@@ -300,7 +334,7 @@ so the same file works for systemd and for rc.subr. Message templates fill in `{
 | `WATCHDOG_IDLE_MIN_TURNS` | `2` | turns ended since the last clear before an idle clear (the resume prompt is one) |
 | `WATCHDOG_NUDGE_SEC` | `0` | nudge after this long idle, then at most this often; `0` = never |
 | `WATCHDOG_FLUSH_MAX` | `180` | seconds to wait for the warning's turn to end; past it, `/clear` goes in once the session is idle |
-| `WATCHDOG_CLEAR_LOST_SEC` | `1800` | a `/clear` with no new transcript after this is lost; also how long a pending clear may wait to be typed |
+| `WATCHDOG_CLEAR_LOST_SEC` | `1800` | a `/clear` with no new transcript after this is lost; also how long a pending clear may wait to be typed, and how long a prompt waits for the answer about a blocked command |
 | `WATCHDOG_COOLDOWN_SEC` | `60` | quiet time after a clear |
 | `WATCHDOG_ESCALATE_SEC` | `300` | a clear blocked this long sends `escalate`; a killed session not back after this, `stuck` |
 | `WATCHDOG_POLL_SEC` | `2` | poll interval |
@@ -330,7 +364,8 @@ transcript `0600`, which masks the inherited ACL, and the watchdog raises the ma
 - A second Claude Code session started in the same directory writes a new transcript too, and the
   watchdog follows it. One session per directory.
 - The pane reading follows what Claude Code renders today; `status` shows what it reads. The
-  dialog formats were measured on Claude Code 2.1.346 (`tests/fixtures/`).
+  dialog formats were measured on Claude Code 2.1.346, the blocked command's card on 2.1.358
+  (`tests/fixtures/`).
 - A prompt of more than 800 characters does not go in: Claude Code shows it as `[Pasted text #1]`,
   and the watchdog sends only what it can read back. Put the text in a file and name the file.
 - A multi-select question toggles its options by digit, but its `Next` has no number: that step

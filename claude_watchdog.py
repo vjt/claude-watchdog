@@ -18,8 +18,8 @@ its pane, once, and gives it the resume prompt; one that somebody left it
 leaves alone. With WATCHDOG_WATCHD_CHECK it also asks watchd's
 scripts/watchd-check whether the session's watchd plugin is alive, and when it
 is DEAD keeps the evidence and types /reload-plugins. It announces a dialog
-open in the pane, and answers it, or types a restore after an Esc, when
-`request` asks. Configuration is environment only: see README.md.
+open in the pane, or a command that auto mode blocked, and answers it, or types
+a restore after an Esc, when `request` asks. Configuration is environment only: see README.md.
 
     claude_watchdog.py           run
     claude_watchdog.py status    look at the transcript and the pane once, exit
