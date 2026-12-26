@@ -137,6 +137,20 @@ def test_dequeued_input_keeps_it_busy_across_the_old_turns_end():
     assert s.current(100) == wd.BUSY
 
 
+def test_a_note_recorded_after_the_turn_starts_none():
+    # A subagent that handed its report back ends: Claude Code takes the notice off
+    # the queue and only writes it down. A row that starts a turn has a turnOrigin.
+    def notice(**kw):
+        return rec(type="user", rowSource="recorded", origin={"kind": "task-notification"},
+                   message={"role": "user", "content": "<task-notification>"}, **kw)
+    s, _ = feed(prompt() + reply("end_turn") + dequeue() + turn_end() + notice())
+    assert s.current(0) == wd.IDLE and s.turns == 1
+    s, _ = feed(turn() + dequeue() + notice(turnOrigin="task_notification"))
+    assert s.current(100) == wd.BUSY
+    s, _ = feed(prompt() + tool_use() + notice())  # in a turn it ends nothing
+    assert s.current(100) == wd.BUSY
+
+
 def test_local_command_is_idle_and_no_turn():
     s, _ = feed(dequeue() + local_command("/clear"))
     assert s.current(0) == wd.IDLE and s.turns == 0

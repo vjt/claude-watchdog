@@ -145,6 +145,8 @@ class Session:
             # model is about to run. The gap between a tool_result and the
             # next assistant record is a turn in flight too.
             self.pending_input = False
+            if self.state == IDLE and rec.get("rowSource") == "recorded" and not rec.get("turnOrigin"):
+                return  # written down after the turn, for the next one to read: it starts none
             decision = rec.get("permissionDecision") or {}
             if (decision.get("decision"), decision.get("reasonType")) == ("reject", "classifier") \
                     and self.call[0] in (b.get("tool_use_id") for b in _blocks(msg)):
