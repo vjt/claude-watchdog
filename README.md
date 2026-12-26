@@ -220,7 +220,8 @@ border:
    "options": [{"n": 1, "label": "Yes"}, {"n": 2, "label": "Yes, and always allow access to"},
                {"n": 3, "label": "No"}]}
   ```
-  `id` hashes the dialog's text from its title down, with the `❯` left out: moving the selection is
+  `id` hashes the dialog's text from its title down, with the `❯` and Claude Code's countdown ("will
+  automatically block this request in 1:56") left out: moving the selection, or a second gone by, is
   the same dialog, anything else on it (another question, a toggled checkbox, the same prompt
   wrapped again on a resized pane) is another. `lines` is everything under the title, dedented,
   options and their descriptions included, without the `╌` separators. An option's `label` is its
