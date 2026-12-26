@@ -1520,6 +1520,34 @@ def test_the_log_says_what_changed_in_an_open_dialog(tmp_path):
     assert any("the text of the open dialog changed: ['12s left']" in line for line in r.logs)
 
 
+def counting(left: str, wrap: str = "to avoid\n ") -> str:
+    """A dialog that Claude Code will answer by itself, as a pane 71 wide shows it."""
+    at = " Do you want to proceed?"
+    screen = fixture("perm-bash")
+    assert at in screen
+    line = f" ⚠ Claude Code will automatically block this request in {left}, to avoid holding up an unattended session\n"
+    return screen.replace(at, line.replace("to avoid ", wrap) + "\n" + at)
+
+
+def test_a_countdown_in_a_dialog_is_not_another_dialog(tmp_path):
+    r = Rig(tmp_path, history=turn())
+    r.pane.screen = counting("1:58")
+    r.run(4)
+    shown = dialog_of(r)
+    for left in ("1:56", "0:45", "0:09"):
+        r.pane.screen = counting(left)
+        r.run(4)
+    r.pane.screen = counting("0:07", wrap="to\n avoid ")  # shorter, so it wraps elsewhere
+    r.run(4)
+    assert [e for e, _ in r.notes] == ["dialog"]
+    assert not any("the text of the open dialog changed" in line for line in r.logs)
+    assert wd.Dialog.parse(counting("0:05")).id == shown["id"]  # what a person picks on the first still counts
+    assert any("in 1:58, to avoid" in line for line in shown["lines"])  # and they are told of it
+    r.pane.screen = counting("0:05").replace("touch", "rm")
+    r.run(4)
+    assert [e for e, _ in r.notes] == ["dialog", "dialog-gone", "dialog"]
+
+
 def test_dialog_announced_without_a_transcript_and_during_a_clear(tmp_path):
     r = Rig(tmp_path)
     r.file.unlink()  # Claude Code asks for folder trust before it writes one

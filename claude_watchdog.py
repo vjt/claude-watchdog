@@ -249,6 +249,10 @@ def _is_rule(line: str) -> bool:
 DIALOG_FOOTER = re.compile(FOOTER, re.IGNORECASE)
 DIALOG_TOP = {"─", "▔"}
 OPTION = re.compile(r"(\d+)\.\s+(\S.*)")
+# In a session nobody watches, a dialog counts down to its own "no", and the line is
+# drawn anew each second: a clock, no part of what is asked. It wraps where the pane ends.
+COUNTDOWN = re.compile(r"\s+".join(
+    r"⚠ Claude Code will automatically block this request in \S+ to avoid holding up an unattended session".split()))
 CURSOR = "❯"
 
 
@@ -265,7 +269,7 @@ class Option:
 
 @dataclass
 class Dialog:
-    id: str               # hash of the dialog's text, the cursor left out
+    id: str               # hash of the dialog's text, the cursor and the countdown left out
     title: str
     lines: list[str]      # the text under the title, options included, dedented
     options: list[Option] = field(default_factory=list)
@@ -296,7 +300,7 @@ class Dialog:
             body.insert(0, "(the top of this dialog is off the screen)")
         # Moving the cursor is the same dialog: "❯" becomes a space, columns stay.
         plain = [line.replace(CURSOR, " ") for line in body]
-        ident = hashlib.sha256("\n".join(plain).encode("utf-8")).hexdigest()
+        ident = hashlib.sha256(COUNTDOWN.sub("", "\n".join(plain)).encode("utf-8")).hexdigest()
         options, numbered, cursor = cls._options(body)
         rest = [line for line in plain[1:] if not _box_drawing(line)]
         while rest and not rest[0].strip():
