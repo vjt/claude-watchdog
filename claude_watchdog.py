@@ -449,6 +449,9 @@ class Dialog:
         return f"{self.title.rstrip(':')}: {opts}" if opts else self.title
 
 
+TYPING = "someone is typing in the input box"
+
+
 @dataclass
 class PaneView:
     box: bool = False
@@ -492,7 +495,7 @@ class PaneView:
         if self.busy:
             return "a turn is running"
         if self.typed:
-            return "someone is typing in the input box"
+            return TYPING
         if self.form:
             return ASKED
         return None
@@ -556,6 +559,19 @@ class Tmux:
             if len(parts) == 3:
                 procs.append((parts[0], parts[1], parts[2]))
         return procs
+
+    def environ(self, pid: int | str, name: str) -> str | None:
+        """A variable a process was started with, "" if it was not there, None if
+        ps shows no environment (another user's process, or none)."""
+        try:
+            out = self._run(["ps", "eww", "-o", "command=", "-p", str(pid)], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace", timeout=CMD_TIMEOUT).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        words = out.split()  # the command and its environment, in either order
+        if not any(w.startswith("PATH=") for w in words):
+            return None
+        return next((w[len(name) + 1:] for w in words if w.startswith(name + "=")), "")
 
 
 def _same_dir(path: str, want: Path | None) -> bool:
@@ -834,6 +850,61 @@ class Config:
             except OSError:
                 return ""
         return self.resume_prompt
+
+
+# --- prompt suggestions --------------------------------------------------------
+
+# Claude Code writes a suggested prompt into the empty input box, dim. The
+# capture has no colours, so it reads as a draft, and nothing is typed over a
+# draft. Whether a session does that is in its configuration, not on its screen:
+# https://code.claude.com/docs/en/interactive-mode#turn-prompt-suggestions-off
+SUGGEST_ENV = "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"
+SUGGEST_KEY = "promptSuggestionEnabled"
+SUGGEST_HARM = "one in the input box looks like a draft and holds /clear back"
+SUGGEST_FIX = (f"{SUGGEST_HARM}: start claude with {SUGGEST_ENV}=false, or set {SUGGEST_KEY} to false "
+               "in its settings.json")
+
+
+def suggestions(cfg: Config, tmux, pid: int | str | None) -> tuple[bool | None, str]:
+    """(on, why): False when something turns them off, None when what decides
+    cannot be read. The variable wins over the key, and in a settings file it
+    overwrites the one the process was started with; between files local, project,
+    user. Managed settings and --settings are not looked at."""
+    files = [cfg.session_dir / ".claude" / name for name in ("settings.local.json", "settings.json")
+             ] if cfg.session_dir else []
+    found = []
+    for path in [*files, cfg.project_dir.parent.parent / "settings.json"]:
+        try:
+            settings = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            return None, f"cannot read {path} ({getattr(e, 'strerror', None) or e}); if they are on, {SUGGEST_FIX}"
+        if isinstance(settings, dict):
+            env = settings.get("env")
+            found.append((path, settings, env if isinstance(env, dict) else {}))
+
+    def say(value, name: str, where) -> tuple[bool, str]:
+        on = str(value).lower() != "false"
+        return on, f"{name}={str(value).lower()} in {where}" + (f"; {SUGGEST_HARM}: set it to false there" if on else "")
+
+    for path, _, env in found:
+        if SUGGEST_ENV in env:
+            return say(env[SUGGEST_ENV], SUGGEST_ENV, path)
+    value = None if pid is None else tmux.environ(pid, SUGGEST_ENV)
+    if value is None:
+        what = "the session's process is not found" if pid is None else f"cannot read the environment of process {pid}"
+        return None, f"{what}; if they are on, {SUGGEST_FIX}"
+    if value:
+        return say(value, SUGGEST_ENV, f"the environment of process {pid}")
+    for path, settings, _ in found:
+        if SUGGEST_KEY in settings:
+            return say(settings[SUGGEST_KEY], SUGGEST_KEY, path)
+    return True, f"nothing turns them off; {SUGGEST_FIX}"
+
+
+def _suggestions_line(on: bool | None, why: str) -> str:
+    return f"suggestions: {'unknown' if on is None else 'on' if on else 'off'}, {why}"
 
 
 # --- watchd ------------------------------------------------------------------
@@ -1239,6 +1310,7 @@ class Watchdog:
                 self.agent["pid"] = None
             else:
                 self.log(f"the session is still process {pid} in pane {self.agent['pane']}")
+                self._say_suggestions(pid)
         self._attach(path, now, history=True)
         if self.phase == CLEARING and files - seen:
             self.phase = CLEARED  # it stopped between the /clear and writing that down
@@ -1295,6 +1367,7 @@ class Watchdog:
             kept = self.tmux.keep_if_killed(row["id"])
             self.log(f"the session is process {pid} in pane {row['id']}"
                      + ("" if kept else ", which tmux would not keep if it were killed"))
+            self._say_suggestions(pid)
             if self.phase == AWAY:
                 if self.session is not None:
                     self.session.cut(now)
@@ -1303,6 +1376,11 @@ class Watchdog:
                 self._enter(RESUMING if self.ending == KILLED else ARMED, now)
         elif self.phase == AWAY and self.ending != LEFT:
             self._gone(now)
+
+    def _say_suggestions(self, pid: str) -> None:
+        on, why = suggestions(self.cfg, self.tmux, pid)
+        if on is not False:
+            self.log(_suggestions_line(on, why))
 
     def _gone(self, now: float) -> None:
         """Ended with status 0, or its pane closed: somebody's wish, told and
@@ -1799,10 +1877,16 @@ class Watchdog:
                 block = None
                 self.log(f"{what}: nobody answered in {int(asked)}s, going on without the blocked command")
         if block:
+            on = False
+            if block == TYPING:
+                on, how = suggestions(self.cfg, self.tmux, self.agent and self.agent["pid"])
+                if on:
+                    block = f"the input box holds a draft, or a prompt suggestion: they are on, {how}"
             # Someone at the keyboard can see it: no escalation for typing. A
-            # session that waits for its resume prompt does not show it.
+            # session that waits for its resume prompt does not show it, and
+            # nobody at all may be behind a suggestion.
             return self._blocked(what, f"pane {pane}: {block}",
-                                 escalate and (not view.typed or self.phase == RESUMING))
+                                 escalate and (not view.typed or self.phase == RESUMING or bool(on)))
         self._unblocked(f"pane {pane} usable again")
         return self._send(pane, text, what) is None
 
@@ -1901,6 +1985,7 @@ def status(cfg: Config, tmux, now: float, watchd: Watchd | None = None) -> list[
         raw = tmux.capture(pane)
         block = "cannot read it" if raw is None else PaneView.parse(raw).blocker()
         lines.append(f"pane: {pane}, " + (block or "ready (input box empty, not busy, no dialog)"))
+        lines.append(_suggestions_line(*suggestions(cfg, tmux, pid)))
     if watchd is not None:
         try:
             verdict = watchd.check()

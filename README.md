@@ -24,6 +24,19 @@ mkdir -p ~/.local/bin ~/.config/claude-watchdog
 ln -s ~/code/claude-watchdog/claude_watchdog.py ~/.local/bin/claude-watchdog
 ```
 
+Turn [prompt suggestions](https://code.claude.com/docs/en/interactive-mode#turn-prompt-suggestions-off)
+off in the session. Claude Code writes them, dim, into the empty input box; on the captured screen they
+look like something you typed and did not send, and the watchdog never types over a draft: no warning,
+no `/clear`. Either start the session with the variable, which goes in Claude Code's environment and
+does nothing in the watchdog's:
+
+```sh
+CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude
+```
+
+or put `"promptSuggestionEnabled": false` in the `settings.json` it reads (`~/.claude/settings.json` is
+for all your sessions).
+
 Describe the session in `~/.config/claude-watchdog/<name>.env`. The minimum is the directory the
 session was started in; the pane is then the one running `claude` with that working directory:
 
@@ -42,6 +55,7 @@ Check what it sees, with the same environment:
 transcript: /home/me/.claude/projects/-home-me-projects-mybot/3f2c....jsonl (41s since last write)
 turn: idle, 12 ended; context 162567 of 300000 allowed (claude-opus-5-5)
 pane: %0, ready (input box empty, not busy, no dialog)
+suggestions: off, promptSuggestionEnabled=false in /home/me/.claude/settings.json
 ```
 
 Run it:
@@ -117,7 +131,7 @@ that nobody else has to know it. It ends in `|| exit`, which makes the shell pas
 pane and stay after an `/exit`:
 
 ```sh
-start='claude --continue || exit'
+start='CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false claude --continue || exit'
 tmux set-option -p -t "$pane" @start "$start"
 tmux send-keys -t "$pane" -l "$start"; tmux send-keys -t "$pane" Enter
 ```
@@ -136,6 +150,13 @@ Text and Enter are sent
 separately; it checks before Enter that the box holds the text and nothing else, so what somebody
 starts to type in that second is not sent with it, and after it that the box let go. Newlines in a
 prompt are typed as spaces.
+
+A full input box holds a clear back without an `escalate`: whoever is typing can see it. Where prompt
+suggestions are on it may be one of those, with nobody there, so it escalates and says so; it still
+types nothing. Whether they are on it reads where Claude Code does: the variable in the settings files
+(local, project, user) or in the environment of the session's process, then the key in the same files.
+It says so in `status`, and in the log for each session it finds with them on, or where it cannot read
+that (another user's session). It does not look at managed settings, nor at `--settings`.
 
 **The pane**, in this order of configuration: `WATCHDOG_PANE` (a pane id like `%3`, while it runs
 `WATCHDOG_PANE_CMD` in `WATCHDOG_SESSION_DIR`: after the tmux server starts again the id is another

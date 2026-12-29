@@ -308,6 +308,7 @@ class FakeTmux:
         self.submitted = []
         self.on_submit = on_submit
         self.procs = []
+        self.env = None         # the environment of the session's process, None if it cannot be read
         self.keys = []          # every type() and key(), in order
         self.on_dialog_key = None  # (pane, key) for keys sent while a fixed screen shows
         self.on_shell = lambda text: None  # a line entered in a pane that runs a shell
@@ -363,6 +364,9 @@ class FakeTmux:
 
     def processes(self):
         return self.procs
+
+    def environ(self, pid, name):
+        return None if self.env is None else self.env.get(name, "")
 
     def keep_if_killed(self, pane):
         self._p(pane).kept = True
@@ -1865,6 +1869,123 @@ def test_a_folder_that_cannot_be_read_is_not_an_empty_one(tmp_path):
         r.dir.chmod(0o700)
     r.run(10)
     assert [e for e, _ in r.notes] == ["escalate", "recovered"] and r.wd.session.turns == 3
+
+
+# --- prompt suggestions ---------------------------------------------------------
+
+# What a session shows on its first screen with suggestions on, measured on
+# 2.1.358: dim, which capture-pane -p does not say.
+SUGGESTED = screen(typed='Try "how does <filepath> work?"')
+OFF, ON = {wd.SUGGEST_ENV: "false"}, {wd.SUGGEST_ENV: "true"}
+
+
+def suggesting(tmp_path, env=None, user=None, project=None, local=None):
+    """What the watchdog says of a session with that environment and those settings files."""
+    home, work = tmp_path / "home" / ".claude", tmp_path / "work"
+    (home / "projects" / "x").mkdir(parents=True)
+    (work / ".claude").mkdir(parents=True)
+    for path, value in ((home / "settings.json", user), (work / ".claude" / "settings.json", project),
+                        (work / ".claude" / "settings.local.json", local)):
+        if value is not None:
+            path.write_text(value if isinstance(value, str) else json.dumps(value))
+    tmux = FakeTmux()
+    tmux.env = env
+    return wd.suggestions(wd.Config(session_dir=work, project_dir=home / "projects" / "x"), tmux, 7)
+
+
+KEY_OFF, KEY_ON = {wd.SUGGEST_KEY: False}, {wd.SUGGEST_KEY: True}
+
+
+@pytest.mark.parametrize("on, where, files", [
+    (True, "nothing turns them off", dict(env={})),
+    (False, "the environment of process 7", dict(env=OFF)),
+    (True, "the environment of process 7", dict(env=ON)),
+    (False, "/home/.claude/settings.json", dict(env={}, user=KEY_OFF)),
+    # The key: local, then project, then user. The variable beats it from anywhere, and
+    # one in a settings file overwrites the shell's.
+    (True, "/work/.claude/settings.json", dict(env={}, user=KEY_OFF, project=KEY_ON)),
+    (False, "/work/.claude/settings.local.json", dict(env={}, project=KEY_ON, local=KEY_OFF)),
+    (False, "the environment of process 7", dict(env=OFF, local=KEY_ON)),
+    (True, "the environment of process 7", dict(env=ON, local=KEY_OFF)),
+    (False, "/home/.claude/settings.json", dict(env=ON, user={"env": OFF}, local=KEY_ON)),
+    # Not to be read is not off, nor on.
+    (None, "cannot read the environment of process 7", dict(env=None, user=KEY_OFF)),
+    (False, "/home/.claude/settings.json", dict(env=None, user={"env": OFF})),
+    (None, "/home/.claude/settings.json", dict(env={}, user="{half a fi")),
+])
+def test_where_prompt_suggestions_are_turned_off(tmp_path, on, where, files):
+    got, why = suggesting(tmp_path, **files)
+    assert got is on and where in why
+    assert (wd.SUGGEST_HARM in why) == (got is not False)  # and what to do about it
+
+
+def test_settings_that_are_no_settings_turn_nothing_off(tmp_path):
+    assert suggesting(tmp_path, env={}, user=[1], project={"env": None})[0] is True
+
+
+def test_a_session_nobody_found_has_no_environment(tmp_path):
+    cfg = wd.Config(session_dir=tmp_path, project_dir=tmp_path / "a" / "b")
+    assert wd.suggestions(cfg, FakeTmux(), None)[0] is None
+
+
+def suggesting_rig(tmp_path, env):
+    r = Rig(tmp_path, history=turn(), resume_prompt="/start", escalate_sec=300)
+    r.tmux.procs = [("100", "1", "claude")]
+    r.tmux.env = env
+    return r
+
+
+def test_the_watchdog_says_at_its_start_that_suggestions_are_on(tmp_path):
+    r = suggesting_rig(tmp_path, {})
+    r.run(20)
+    assert len([line for line in r.logs if wd.SUGGEST_ENV + "=false" in line]) == 1
+    r.restart()
+    r.run(20)
+    assert len([line for line in r.logs if wd.SUGGEST_ENV + "=false" in line]) == 2
+    assert "suggestions: on" in "\n".join(wd.status(r.cfg, r.tmux, r.clock.now))
+    (tmp_path / "off").mkdir()
+    r = suggesting_rig(tmp_path / "off", OFF)
+    r.run(20)
+    assert not any("uggestion" in line for line in r.logs)
+    assert "suggestions: off" in "\n".join(wd.status(r.cfg, r.tmux, r.clock.now))
+
+
+def test_a_suggestion_that_holds_a_clear_back_is_told(tmp_path):
+    # https://github.com/vjt/claude-watchdog/issues/1: it said that someone was
+    # typing, and told nobody. It still types nothing: a draft looks the same.
+    r = suggesting_rig(tmp_path, {})
+    r.pane.screen = SUGGESTED
+    r.wd._sigusr1(None, None)
+    r.run(400)
+    assert r.sent == [] and r.tmux.keys == []
+    assert [e for e, _ in r.notes] == ["escalate"]
+    assert "holds a draft, or a prompt suggestion" in r.notes[0][1] and wd.SUGGEST_ENV + "=false" in r.notes[0][1]
+    r.pane.screen = None
+    r.run(20)
+    assert is_warning(r.sent[0]) and r.sent[1:] == ["/clear", "/start"]
+
+
+def test_with_suggestions_off_a_full_box_is_a_draft_and_nobody_is_told(tmp_path):
+    r = suggesting_rig(tmp_path, OFF)
+    r.pane.typed = "half a sente"
+    r.wd._sigusr1(None, None)
+    r.run(400)
+    assert r.sent == [] and r.notes == [] and r.pane.typed == "half a sente"
+    assert any("someone is typing" in line for line in r.logs)
+
+
+@pytest.mark.parametrize("out, value", [
+    ("claude --continue PATH=/bin CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false TERM=tmux\n", "false"),
+    ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false PATH=/bin claude --continue\n", "false"),  # FreeBSD: before
+    ("claude --continue PATH=/bin TERM=tmux\n", ""),
+    ("claude --continue\n", None),  # another user's process: no environment, no error
+    ("", None),
+])
+def test_a_variable_of_a_process(out, value):
+    def run(argv, **kw):
+        assert argv == ["ps", "eww", "-o", "command=", "-p", "7"]
+        return subprocess.CompletedProcess(argv, 0, out, "")
+    assert wd.Tmux(run=run).environ(7, wd.SUGGEST_ENV) == value
 
 
 def test_answer_sends_only_the_digit_and_sees_the_dialog_go(tmp_path):
